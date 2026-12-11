@@ -38,6 +38,13 @@ from pylibs_stats.core.features.expression import split_ratio
 from pylibs_stats.core.io.reader import LibsReader
 from pylibs_stats.core.io.store import ResultsStore
 from pylibs_stats.core.logging import get_logger
+from pylibs_stats.core.pipeline import stamps
+from pylibs_stats.core.pipeline.bin_range import (
+    DEFAULT_BIN_RANGE_METHOD,
+    DEFAULT_N_BINS,
+    BinningIdentity,
+    get_bin_range_spec,
+)
 from pylibs_stats.core.pipeline.distributions import Distribution2D, compute_distribution_2d
 from pylibs_stats.core.project.registry import Registry
 from pylibs_stats.core.runs.executor import WorkerPool, execute
@@ -52,24 +59,29 @@ RatioRawData = dict[str, tuple[str, str, np.ndarray, np.ndarray]]
 class _WorkerState:
     feature_ids: list[str]
     ratio_raw: RatioRawData
+    bin_range_method: str
 
 
 _STATE: _WorkerState | None = None
 
 
-def init_worker(feature_ids: list[str], ratio_raw: RatioRawData) -> None:
+def init_worker(feature_ids: list[str], ratio_raw: RatioRawData, bin_range_method: str) -> None:
     """`ProcessPoolExecutor` initializer (also called directly, once, for
     the sequential `n_processes<=1` path): stash this run's read-only
     inputs in process-global state once per worker process."""
     global _STATE
-    _STATE = _WorkerState(feature_ids=feature_ids, ratio_raw=ratio_raw)
+    _STATE = _WorkerState(
+        feature_ids=feature_ids, ratio_raw=ratio_raw, bin_range_method=bin_range_method
+    )
 
 
 def compute_one(index: int) -> Distribution2D:
     state = _STATE
     assert state is not None, "init_worker must run before compute_one"
     num_expr, den_expr, numerator, denominator = state.ratio_raw[state.feature_ids[index]]
-    return compute_distribution_2d(numerator, denominator, num_expr, den_expr)
+    return compute_distribution_2d(
+        numerator, denominator, num_expr, den_expr, bin_range_method=state.bin_range_method
+    )
 
 
 def _ratio_features(registry: Registry) -> dict[str, tuple[str, str]]:
@@ -81,22 +93,41 @@ def _ratio_features(registry: Registry) -> dict[str, tuple[str, str]]:
 
 
 def _stale_ratio_feature_ids(
-    store: ResultsStore, sample_id: str, feature_ids: list[str]
+    store: ResultsStore, sample_id: str, feature_ids: list[str], binning: BinningIdentity
 ) -> list[str]:
     """Feature ids (already filtered to ratio, non-out-of-range features)
-    whose stored distribution_2d `feature_hash` attribute is missing or
-    doesn't match its current one on the features array."""
+    whose stored distribution_2d is missing, came from a different feature
+    definition, or was computed by a different metric/binning definition.
+
+    No 2D metric depends on the bin range -- the joint and marginal
+    histograms span the full min..max range whatever the method -- but the
+    stored `display_counts` DOES, since panel (B)'s window is the method
+    applied to each side. So the whole stamp is compared, not just the
+    metric hashes, or a method change would leave a figure drawn from the
+    old window while the result claimed the new one.
+    """
     features_array = store.get_features_array(sample_id)
     current_hashes = (
         cast(dict[str, str], features_array.attrs.get("feature_hashes", {}))
         if features_array is not None
         else {}
     )
+    expected = stamps.current_stamp(binning, "2d")
     stale = []
     for fid in feature_ids:
         arrays = store.get_distribution_2d_arrays(sample_id, fid)
-        stored_hash = arrays[0].attrs.get("feature_hash") if arrays is not None else None
-        if stored_hash != current_hashes.get(fid):
+        if arrays is None:
+            stale.append(fid)
+            continue
+        attrs = arrays[0].attrs
+        if attrs.get("feature_hash") != current_hashes.get(fid):
+            stale.append(fid)
+            continue
+        reasons = stamps.stamp_differences(stamps.read_stamp(attrs, "2d"), expected)
+        if reasons:
+            logger.info(
+                "Recomputing distribution_2d for %s/%s: %s", sample_id, fid, "; ".join(reasons)
+            )
             stale.append(fid)
     return stale
 
@@ -107,19 +138,32 @@ class Distribution2DStep:
     requires: str | None = "features"
     needs_reader = False
 
-    def __init__(self, n_processes: int = 1, pool: WorkerPool | None = None):
+    def __init__(
+        self,
+        n_processes: int = 1,
+        pool: WorkerPool | None = None,
+        bin_range_method: str | None = None,
+    ):
         self.n_processes = n_processes
+        # Held on the step, not only passed to the workers, because is_done()
+        # needs it to build the stamp it compares against.
+        self.bin_range_method = bin_range_method or DEFAULT_BIN_RANGE_METHOD
         # a pool shared with the other distribution step, when the pipeline
         # runner built one -- worker startup is then paid once per pipeline
         # call rather than once per step
         self.pool = pool
+
+    def _binning(self) -> BinningIdentity:
+        return BinningIdentity(
+            n_bins=DEFAULT_N_BINS, bin_range=get_bin_range_spec(self.bin_range_method)
+        )
 
     def is_done(self, store: ResultsStore, sample_id: str, registry: Registry) -> bool:
         out_of_range = set(store.get_out_of_range_feature_ids(sample_id))
         feature_ids = [fid for fid in _ratio_features(registry) if fid not in out_of_range]
         if not feature_ids:
             return True
-        return not _stale_ratio_feature_ids(store, sample_id, feature_ids)
+        return not _stale_ratio_feature_ids(store, sample_id, feature_ids, self._binning())
 
     def run(
         self, reader: LibsReader | None, sample_id: str, store: ResultsStore, registry: Registry
@@ -134,7 +178,7 @@ class Distribution2DStep:
 
         out_of_range = set(store.get_out_of_range_feature_ids(sample_id))
         all_ratio_ids = [fid for fid in ratios if fid not in out_of_range]
-        feature_ids = _stale_ratio_feature_ids(store, sample_id, all_ratio_ids)
+        feature_ids = _stale_ratio_feature_ids(store, sample_id, all_ratio_ids, self._binning())
         if not feature_ids:
             return
 
@@ -177,6 +221,7 @@ class Distribution2DStep:
                 "denominator_bound_min": den_bound_min,
                 "denominator_bound_max": den_bound_max,
                 "feature_hash": feature_hashes.get(feature_id),
+                **stamps.stamp_attributes(self._binning(), "2d"),
             }
             store.create_distribution_2d(
                 sample_id,
@@ -197,5 +242,5 @@ class Distribution2DStep:
             n_processes=self.n_processes,
             pool=self.pool,
             initializer=init_worker,
-            initargs=(feature_ids, ratio_raw),
+            initargs=(feature_ids, ratio_raw, self.bin_range_method),
         )

@@ -7,6 +7,11 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 `pylibs-stats`: statistical processing of LIBS (Laser-Induced Breakdown Spectroscopy) imaging data,
 exposed as a CLI, a small DSL, and (eventually) other interfaces, all built on one façade module.
 
+The companion software paper is published: *SoftwareX* 36 (2026) 103208,
+doi 10.1016/j.softx.2026.103208. It is the citation in `CITATION.cff`'s `preferred-citation` and in
+the README, and it is what "the paper" means throughout this file -- notably in the metric
+definitions, which release 1.2.0 had to reconcile with it.
+
 ## Naming
 
 Hyphen for what a user types, underscore for what Python imports:
@@ -67,6 +72,19 @@ src/pylibs_stats/
   core/
     api.py              # the façade -- the only module CLI/DSL/etc. are allowed to import from
     config.py           # pydantic models: ProjectConfig, SampleConfig, FeatureConfig
+    hashing.py          # canonical_json()/content_hash(): the ONE blake2b + sorted-key JSON
+                        # incantation, shared by features/identity.py, pipeline/bin_range.py
+                        # and pipeline/metrics.py so they agree on HOW a digest is computed.
+                        # INVARIANT: json.dumps' DEFAULT separators are part of the stored
+                        # schema -- compacting them changes every digest ever written and
+                        # marks every feature of every project stale. Pinned digests in
+                        # tests/unit/test_distributions.py
+    provenance.py       # environment_record()/environment_hash()/file_sha256(): what actually
+                        # ran (package version, git sha/branch/dirty OF THE PACKAGE SOURCE --
+                        # never Path.cwd(), which described whatever repo the user launched
+                        # from -- install mode, Python/NumPy/SciPy/zarr/pydantic, platform,
+                        # host, time). The hash excludes host and timestamp, so two machines
+                        # running the same code agree
     atomic.py           # atomic_write_bytes()/atomic_write_text(): temp file + os.replace, for
                         # the project files one process writes while others read. write_text()
                         # truncates first, and registry.json is read UNLOCKED by Project.load --
@@ -94,6 +112,14 @@ src/pylibs_stats/
                         # while already holding it -- see get_or_create. save() itself writes
                         # through core.atomic, which is what makes the unlocked Project.load
                         # reads safe; the lock never runs on the read path
+      location.py           # resolve_project_root(): the ONE answer to "which directory is
+                             # this project in", replacing ~40 inlined copies of
+                             # DEFAULT_PROJECTS_DIR / project_name in api.py. Order: explicit
+                             # argument, PYLIBS_STATS_PROJECTS_DIR/<name>, <repo>/projects/<name>
+                             # when running from a git checkout (detected from the package's own
+                             # path, not the cwd), ./projects/<name>. Also
+                             # warn_if_network_filesystem(): flock may not be honoured across
+                             # hosts on NFS/SMB, and save() rewrites the whole registry
       sample_properties.py  # loads an external per-sample scalar-property CSV (stdlib csv,
                              # no pandas), joined on a sample_name column
       filename_scheme.py     # compiles a "{sample_name}_{layer}"-style template into an
@@ -234,6 +260,28 @@ src/pylibs_stats/
                            # separately-invoked processes, n_processes as an in-process pool --
                            # already one pool for the whole batch, with each sample's own
                            # pipeline running at n_processes=1 so the two levels don't nest)
+      bin_range.py         # BIN_RANGE_METHODS: the registry of ways to choose a 1D histogram's
+                            # bin range, each a BinRangeSpec (name, version, the constants that
+                            # set its bounds, the function) hashed by bin_range_hash. Six today:
+                            # skewness_adaptive (default, bit-identical to 1.1.0's
+                            # window="skew"), medcouple, tukey, mean_8std, median_8std, full.
+                            # A spec's `params` and the keywords bound into its `func` are
+                            # checked equal at import, so the hash can never describe constants
+                            # that did not run; the function body is deliberately NOT hashed
+                            # (bytecode churns on refactors) -- a changed formula bumps
+                            # `version`. medcouple() never builds its O(n^2) kernel: the kernel
+                            # is monotone along both axes, so counting entries above a
+                            # threshold is one searchsorted per row and the median comes from
+                            # bisecting that count (10^6 values in ~2 s)
+      stamps.py            # the provenance block of a stored distribution (metric hashes and
+                            # versions, the range method/version/hash, n_bins), written, read
+                            # and compared in ONE place for both distribution steps, the
+                            # bootstrap runner and the regression layer. read_stamp()
+                            # synthesizes the stamp a pre-1.2.0 result WOULD have carried from
+                            # a frozen METRIC_SPECS_1_1_0 snapshot, so "stale" is a real answer
+                            # rather than a default. Staleness compares the WHOLE stamp, not
+                            # just the metric hashes: no 2D metric depends on the range, but
+                            # the stored display_counts does
       metrics.py           # every metric's actual math, 1D and 2D, and only there -- see its own
                             # module docstring for "how to add a metric". METRIC_NAMES_1D/_2D name
                             # vocabulary + feature_metric_values() (merges a Distribution1D's and
@@ -356,17 +404,26 @@ src/pylibs_stats/
     cli/app.py            # Typer app; every command is a thin wrapper over core.api; a root
                           # @app.callback() (`main`) handles the global --debug flag, firing
                           # before any subcommand dispatches -- including nested `project`
-                          # subcommands -- so it's the one place a process-wide flag can live
+                          # subcommands -- so it's the one place a process-wide flag can live.
+                          # 1.2.0 adds `project hash` (api.project_hashes),
+                          # `project relocate-samples` and the top-level
+                          # `bin-range-methods`, plus `--bin-range-method` on run-pipeline,
+                          # run-pipeline-batch and add-bootstrap-config
     dsl/
       verbs.py             # UPPERCASE verb functions (CREATEPROJECT, ADDFEATURE, ...), thin
-                            # wrappers over core.api, collected in VERBS
+                            # wrappers over core.api, collected in VERBS. One verb per api
+                            # function, so 1.2.0's additions appear here too:
+                            # RELOCATESAMPLES, LISTBINRANGEMETHODS, COMPUTEDISTRIBUTION
       runner.py             # run_script(): exec()s a script with VERBS pre-injected as globals
 ```
 
 ### Data model
 
-A **project** (`core/project`) is a directory with a `registry.json` (samples + registered feature
-expressions), a `peak_table.csv` (the project's own copy of a peak table, put there by
+A **project** (`core/project`) is a directory with a `registry.json` (`schema_version` 2: samples +
+registered feature expressions, plus a `provenance` block deduplicated by environment hash and
+`created_with`; it does NOT store its own root, so the directory stays movable -- the loader pins
+that field to whatever directory it actually opened, ignoring a stale value from a 1.1.0 file), a
+`peak_table.csv` (the project's own copy of a peak table, put there by
 `use_peak_table`/`USEPEAKTABLE` -- see below), a `results.zarr` (per-sample computed results,
 written by the pipeline), and a `pylibs_stats.log` (every log message emitted while this project was
 the active one, at INFO level by default or DEBUG with the CLI's `--debug` flag -- see
@@ -447,6 +504,28 @@ that last one: bootstrap compares against the hashes on `FeatureStep`'s *stored*
 definition change only reaches a bootstrap run once `RUNPIPELINE` has refreshed that output --
 re-register, re-run the pipeline, then re-run bootstrap.
 
+**Metric identity.** Every metric is a `MetricSpec` (name, version, `depends_on_bins`,
+`depends_on_range`) in `pipeline/metrics.py`, and `METRIC_NAMES_1D`/`_2D` derive from those specs
+rather than being a parallel hand-written list -- an import-time `_validate_registry()` refuses a
+spec with no producer, a producer with no spec (so a metric cannot exist without a version), an
+alias shadowing a live metric, and a 2D metric claiming to depend on a bin range that cannot reach
+it. `metric_identity_hash(spec, binning)` folds in the binning only where the metric depends on it,
+so `Mean`'s hash is invariant to `n_bins` and to the range method while `1D Shannon entropy`'s moves
+with both. **The feature identity hash is deliberately NOT folded into the metric hash**: the two
+stay orthogonal, so a peak redefinition invalidates features without touching metrics and a version
+bump invalidates metrics without touching features. They are combined only at read time, by
+`api.project_hashes`' derived per-cell `result_hash` (feature hash + metric hash + the sample's
+`raw_sha256`, plus the bootstrap config's identity for a bootstrap cell), which is what a pipeline
+runner keys work on.
+
+**Sample paths are absolute**, stored and compared resolved, so the same file registered two ways is
+one sample and a project opened from elsewhere still finds its raw data. A project carried to
+another machine keeps its results but not that route: `relocate_samples`/`RELOCATESAMPLES`/`project
+relocate-samples` repoints a path prefix, and a run that cannot find a raw file names both the path
+and that command. A sample's `raw_sha256` is recorded at first processing and checked where the file
+is about to be read (so an already-complete run pays nothing); a file changed in place is refused,
+since the store holds results derived from its earlier bytes under the same `sample_id`.
+
 `use_peak_table` itself invalidates nothing: it replaces the project's copy and returns. Every
 recomputation above stays lazy, detected from stored hashes on the next run, which is why editing
 `<project_root>/peak_table.csv` in place works identically to re-registering an edited source.
@@ -515,8 +594,9 @@ clipped line can't visually pass through it.
 `compute_regressions` is the one project-wide (not per-sample) analysis that ever fits anything:
 given a CSV of external scalar properties (one row per sample, joined on a `sample_name` column),
 it fits an actual `y = slope*x + intercept` model (X = the external CSV column, Y = a registered
-feature's chosen metric -- one of 12 always-available 1D metrics (mean, median, gini, 1D Shannon
-entropy, ...) plus 5 more for ratio features (2D gini, Pearson-CR, KL divergences, ...), see
+feature's chosen metric -- one of 13 always-available 1D metrics (mean, median, the two 1D Gini
+indices, 1D Shannon entropy, ...) plus 5 more for ratio features (2D gini, Pearson-CR, KL
+divergences, ...), 18 in all, see
 `pipeline.metrics.METRIC_NAMES`) against each numeric CSV column. `metric` (default `"Mean"`) picks
 one; `metric=None` instead fits **every** metric for every selected feature in one call -- an
 "all-metrics sweep", the only thing that gives `compute_correlations` (below) a fully populated
@@ -535,7 +615,10 @@ metric simply isn't computed for it ("metric not computed for this feature"), ot
 real "insufficient data". Every skip is logged at INFO with a per-reason breakdown, following
 `compute_correlations`' own missing-cell precedent; only the unexplained ones
 (`unexpected_skipped_fits`) reach the CLI's console, capped, with the line naming the log file
-holding the rest -- dataset1's 16 features give 126 skips, 124 of them structural.
+holding the rest -- dataset1's 16 features give 128 skips, all 128 structural (re-measured for
+1.2.0: the extra metric adds cells, and the Gini sign guard makes the values-Gini of the four
+log-ratio features entirely NaN, which reclassifies those as "metric not computed" rather than
+leaving two unexplained skips).
 
 Each (CSV column, metric, feature) triple stores its fitted `slope`/`intercept`/`pearson_r`/
 `r_squared`/`mae`/`p_value` plus everything needed to redraw the 95% confidence band later purely
@@ -626,7 +709,8 @@ absent too, since the underlying stats use `fit_gaussian=False`, as above). Map 
 
 ### Bootstrap resampling
 
-`BootstrapConfig` (method, npix-or-pct, n_iterations, base_seed, shuffle) is registered once per
+`BootstrapConfig` (method, npix-or-pct, n_iterations, base_seed, shuffle, bin_range_method) is
+registered once per
 project like a feature (`add_bootstrap_config`, auto-id `bootstrap001`; re-registering the same
 identity with a larger `n_iterations` grows it in place). `run_bootstrap(project, sample_id,
 bootstrap_id)` computes every not-yet-done iteration for that sample: each iteration is a pure
@@ -675,11 +759,24 @@ iteration's metrics -- including not-yet-computed ones, as blank cells -- to a f
   existing CLI workflow tests instead, or ask first if a change seems to call for a new kind of
   test. Three unit files are deliberate exceptions, each holding a guarantee a workflow test
   structurally cannot express -- a numerical identity, or a property of a written file:
-  `test_distributions.py` (metric/property agreement, histogram windowing),
-  `test_libs_writer.py` (round trip, chunked == in-memory, raster->serpentine putting values
-  back unmirrored, the memory-mapped reader matching a full load) and
-  `test_grouped_inference.py` (the weighted group-means line equalling the pooled one, the
-  band's degrees of freedom, exact vs sampled permutations).
+  `test_distributions.py` (metric/property agreement, histogram windowing, the pinned
+  stored-schema digests, `skewness_adaptive` matching 1.1.0 bit for bit, and the medcouple
+  against a naive O(n^2) reference kept in the test file so it cannot be "fixed" alongside the
+  implementation it checks), `test_libs_writer.py` (round trip, chunked == in-memory,
+  raster->serpentine putting values back unmirrored, the memory-mapped reader matching a full
+  load) and `test_grouped_inference.py` (the weighted group-means line equalling the pooled
+  one, the band's degrees of freedom, exact vs sampled permutations).
+- `tests/integration/test_golden_values.py` + `tests/fixtures/` are a fourth exception, approved
+  for release 1.2.0 and worth keeping: `golden_v1_1_0.json` pins 30458 real values (every stored
+  metric, regression scalar and bootstrap value the reference workflow produces over
+  `data/dataset1`), and the test reruns that workflow and compares at rtol 1e-12. It is the only
+  test that reads `data/` rather than synthesising its own `.libs` files, and it SKIPS rather than
+  fails when that data is absent. `golden_workflow.py` is imported by both the generator and the
+  test so the two cannot drift. **A value that moves is mapped in the test's `EXPECTED` rules with
+  a reason; the fixture is never regenerated to make it pass** -- regenerating discards the only
+  evidence a release has that it changed nothing it did not mean to. It caught two real bugs in
+  1.2.0 that nothing else did: permutation seeds that depended on the sweep's shape, and a metric
+  hash that was silently empty.
 - `tests/integration/` files are named per *scenario*, not per module -- `test_bootstrap_concurrent`,
   `test_run_pipeline_batch_concurrent`, `test_registry_concurrent`, `test_parallel_execution` --
   and hold what a CLI workflow

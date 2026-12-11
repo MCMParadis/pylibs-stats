@@ -7,9 +7,18 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from pylibs_stats.core.atomic import atomic_write_text
-from pylibs_stats.core.config import BootstrapConfig, FeatureConfig, ProjectConfig, SampleConfig
+from pylibs_stats.core.config import (
+    BootstrapConfig,
+    FeatureConfig,
+    ProjectConfig,
+    SampleConfig,
+    resolved_sample_path,
+)
 from pylibs_stats.core.exceptions import BootstrapError, ProjectError
+from pylibs_stats.core.pipeline.bin_range import DEFAULT_BIN_RANGE_METHOD
+from pylibs_stats.core.provenance import environment_hash, environment_record, file_sha256
 
+SCHEMA_VERSION = 2
 REGISTRY_FILENAME = "registry.json"
 REGISTRY_LOCK_FILENAME = "registry.json.lock"
 
@@ -67,12 +76,21 @@ class Registry:
         samples: dict[str, SampleConfig] | None = None,
         features: dict[str, FeatureConfig] | None = None,
         bootstrap_configs: dict[str, BootstrapConfig] | None = None,
+        schema_version: int = SCHEMA_VERSION,
+        provenance: dict | None = None,
+        created_with: str | None = None,
     ):
         self.path = path
         self.config = config
         self.samples = samples if samples is not None else {}
         self.features = features if features is not None else {}
         self.bootstrap_configs = bootstrap_configs if bootstrap_configs is not None else {}
+        self.schema_version = schema_version
+        self.provenance = provenance if provenance is not None else {}
+        # The environment the project was created in. Set on the first write
+        # that knows it, so a 1.1.0 project adopts the environment that
+        # migrated it rather than claiming one it never had.
+        self.created_with = created_with
 
     @classmethod
     def create(cls, root: Path, config: ProjectConfig) -> "Registry":
@@ -113,7 +131,17 @@ class Registry:
         if not path.exists():
             raise ProjectError(f"No project found at {root} ({REGISTRY_FILENAME} missing)")
         data = json.loads(path.read_text())
-        config = ProjectConfig.model_validate(data["config"])
+        # The root is whatever directory we just opened, never what the file
+        # claims. A pre-1.2.0 registry stores one, and it is wrong as soon as
+        # the project is copied elsewhere or opened from another working
+        # directory -- which is the whole reason it is no longer written.
+        config = ProjectConfig.model_validate({**data["config"], "root": root})
+        # A 1.1.0 registry has neither key; it loads as schema 1 with no
+        # provenance and is migrated on the next write, which is also when
+        # `created_with` is first recorded.
+        schema_version = int(data.get("schema_version", 1))
+        provenance = dict(data.get("provenance", {}))
+        created_with = data.get("created_with")
         samples = {
             sample_id: SampleConfig.model_validate(sample_data)
             for sample_id, sample_data in data.get("samples", {}).items()
@@ -126,10 +154,27 @@ class Registry:
             bootstrap_id: BootstrapConfig.model_validate(bootstrap_data)
             for bootstrap_id, bootstrap_data in data.get("bootstrap_configs", {}).items()
         }
-        return cls(path, config, samples, features, bootstrap_configs)
+        return cls(
+            path,
+            config,
+            samples,
+            features,
+            bootstrap_configs,
+            schema_version=schema_version,
+            provenance=provenance,
+            created_with=created_with,
+        )
 
     def save(self) -> None:
+        record = environment_record()
+        env_hash = environment_hash(record)
+        provenance = {**self.provenance, env_hash: record}
         data = {
+            "schema_version": SCHEMA_VERSION,
+            # Deduplicated by environment hash: a project processed on three
+            # machines carries three records, not one per write.
+            "provenance": provenance,
+            "created_with": self.created_with or env_hash,
             "config": json.loads(self.config.model_dump_json()),
             "samples": {
                 sample_id: json.loads(sample.model_dump_json())
@@ -194,8 +239,16 @@ class Registry:
         (e.g. as a correlations join key) while `sample_stem` stays a unique
         per-sample display label (e.g. for report titles); `name_parts` holds
         whatever else a filename scheme captured (see `filename_scheme`)."""
+        # Stored absolute, and compared absolute. A relative path is only
+        # meaningful next to the working directory it was typed in, so the
+        # same file registered as ./data/x.libs and as /abs/data/x.libs used
+        # to become two samples, and a project opened from elsewhere could
+        # not find its own raw data at all.
+        path = resolved_sample_path(path)
         with self._locked_update() as fresh:
-            existing = next((s for s in fresh.samples.values() if s.path == path), None)
+            existing = next(
+                (s for s in fresh.samples.values() if resolved_sample_path(s.path) == path), None
+            )
             if existing is not None:
                 updates: dict[str, object] = {}
                 if sample_name is not None:
@@ -215,6 +268,31 @@ class Registry:
                 )
             fresh.samples[sample.sample_id] = sample
         return sample
+
+    def relocate_samples(self, old_prefix: Path, new_prefix: Path) -> list[SampleConfig]:
+        """Repoint every sample whose path starts with `old_prefix` at
+        `new_prefix`, returning the ones that moved.
+
+        For a project carried to another machine or onto mounted storage:
+        the results travel with the project, but the raw files are addressed
+        by absolute path and will not be where they were. Nothing is read or
+        verified here -- a path that still does not exist fails later, with a
+        message naming it.
+        """
+        old_resolved = resolved_sample_path(old_prefix)
+        new_resolved = resolved_sample_path(new_prefix)
+        moved: list[SampleConfig] = []
+        with self._locked_update() as fresh:
+            for sample_id, sample in list(fresh.samples.items()):
+                current = resolved_sample_path(sample.path)
+                if not current.is_relative_to(old_resolved):
+                    continue
+                updated = sample.model_copy(
+                    update={"path": new_resolved / current.relative_to(old_resolved)}
+                )
+                fresh.samples[sample_id] = updated
+                moved.append(updated)
+        return moved
 
     def get_sample(self, sample_id: str) -> SampleConfig:
         sample = self.samples.get(sample_id)
@@ -237,13 +315,29 @@ class Registry:
         sibling process's own concurrent update) -- see
         `_locked_registry_dir`."""
         with self._locked_update() as fresh:
-            sample = fresh.get_sample(sample_id).model_copy(
-                update={
-                    "results_path": results_path,
-                    "processed_at_utc": datetime.now(UTC),
-                    "processed_at_dst": datetime.now().astimezone(),
-                }
-            )
+            current = fresh.get_sample(sample_id)
+            updates: dict[str, object] = {
+                "results_path": results_path,
+                "processed_at_utc": datetime.now(UTC),
+                "processed_at_dst": datetime.now().astimezone(),
+            }
+            raw_path = resolved_sample_path(current.path)
+            if raw_path.is_file():
+                digest = file_sha256(raw_path)
+                size = raw_path.stat().st_size
+                if current.raw_sha256 is not None and current.raw_sha256 != digest:
+                    # Reprocessing raw data in place is not supported -- the
+                    # store has results from the OLD bytes under this
+                    # sample_id and nothing can tell them apart afterwards.
+                    raise ProjectError(
+                        f"The raw file for sample {sample_id!r} has changed since it was "
+                        f"processed ({raw_path}): stored sha256 {current.raw_sha256[:12]}..., "
+                        f"now {digest[:12]}.... Reprocessing raw data in place is not "
+                        "supported; register it in a new project instead."
+                    )
+                updates["raw_sha256"] = digest
+                updates["raw_size"] = size
+            sample = current.model_copy(update=updates)
             fresh.samples[sample.sample_id] = sample
         return sample
 
@@ -279,8 +373,10 @@ class Registry:
         n_iterations: int = 100,
         base_seed: int = 0,
         shuffle: bool = False,
+        bin_range_method: str = DEFAULT_BIN_RANGE_METHOD,
     ) -> BootstrapConfig:
-        """Register (method, npix-or-pct, base_seed, shuffle) as a bootstrap
+        """Register (method, npix-or-pct, base_seed, shuffle, bin_range_method)
+        as a bootstrap
         config -- auto-assigning a sequential id like 'bootstrap001' -- or,
         if that exact identity is already registered, grow its
         `n_iterations` in place (a smaller/equal value is a no-op) rather
@@ -294,8 +390,8 @@ class Registry:
                 (
                     b
                     for b in fresh.bootstrap_configs.values()
-                    if (b.method, b.npix, b.pct, b.base_seed, b.shuffle)
-                    == (method, npix, pct, base_seed, shuffle)
+                    if (b.method, b.npix, b.pct, b.base_seed, b.shuffle, b.bin_range_method)
+                    == (method, npix, pct, base_seed, shuffle, bin_range_method)
                 ),
                 None,
             )
@@ -314,6 +410,7 @@ class Registry:
                     n_iterations=n_iterations,
                     base_seed=base_seed,
                     shuffle=shuffle,
+                    bin_range_method=bin_range_method,
                 )
             fresh.bootstrap_configs[config.bootstrap_id] = config
         return config

@@ -35,8 +35,8 @@ authors:
     orcid: "https://orcid.org/0000-0002-8887-6730"
     affiliation: "Université de Montréal"
 
-version: 1.1.0
-date-released: 2026-10-28
+version: 1.2.0
+date-released: 2026-12-07
 
 license: BSD-3-Clause
 repository-code: "https://github.com/MCMParadis/pylibs-stats"
@@ -46,6 +46,20 @@ identifiers:
   - type: doi
     value: "10.5281/zenodo.22313353"
     description: "Concept DOI resolving to the latest release of pylibs-stats."
+
+preferred-citation:
+  type: article
+  title: "pylibs-stats: statistical processing of LIBS imaging data"
+  journal: SoftwareX
+  volume: 36
+  start: 103208
+  year: 2026
+  doi: "10.1016/j.softx.2026.103208"
+  authors:
+    - family-names: "Michaud Paradis"
+      given-names: "Marie-Chloé"
+      orcid: "https://orcid.org/0009-0002-6138-9024"
+      affiliation: "Université de Montréal"
 
 keywords:
   - laser-induced breakdown spectroscopy

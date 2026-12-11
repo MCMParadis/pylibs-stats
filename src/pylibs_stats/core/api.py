@@ -8,8 +8,9 @@ directly.
 import math
 import re
 from collections import Counter
+from collections.abc import Mapping
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import numpy as np
 import zarr
@@ -19,12 +20,15 @@ from pylibs_stats.core.config import BootstrapConfig, FeatureConfig, ProjectConf
 from pylibs_stats.core.exceptions import (
     BootstrapError,
     CorrelationError,
+    DistributionError,
     ProjectError,
     RegressionError,
     ResultsError,
 )
 from pylibs_stats.core.features.expression import validate_expression
+from pylibs_stats.core.features.identity import feature_identity_hash
 from pylibs_stats.core.features.peak_table import (
+    PEAK_TABLE_FILENAME,
     PeakEntry,
     PeakTableResult,
     elements_in_table,
@@ -32,6 +36,7 @@ from pylibs_stats.core.features.peak_table import (
     load_project_peak_table,
     peaks_for_element,
 )
+from pylibs_stats.core.hashing import content_hash
 from pylibs_stats.core.io.convert import convert_ele_to_libs as _convert_ele_to_libs
 from pylibs_stats.core.io.pack import PackManifest, PackResult, VerifyResult
 from pylibs_stats.core.io.pack import list_manifests as _list_manifests
@@ -46,8 +51,17 @@ from pylibs_stats.core.io.store import RESULTS_DIRNAME, ResultsStore
 from pylibs_stats.core.io.writers.libs_writer import load_array as _load_array
 from pylibs_stats.core.io.writers.libs_writer import load_csv_matrix as _load_csv_matrix
 from pylibs_stats.core.io.writers.libs_writer import write_libs as _write_libs
-from pylibs_stats.core.logging import configure_console_logging, get_logger
+from pylibs_stats.core.logging import LOG_FILENAME, configure_console_logging, get_logger
 from pylibs_stats.core.logging import set_debug_logging as _set_debug_logging
+from pylibs_stats.core.pipeline import stamps
+from pylibs_stats.core.pipeline.bin_range import (
+    BIN_RANGE_METHODS,
+    DEFAULT_BIN_RANGE_METHOD,
+    DEFAULT_N_BINS,
+    BinningIdentity,
+    bin_range_hash,
+    get_bin_range_spec,
+)
 from pylibs_stats.core.pipeline.bootstrap.csv_export import (
     export_bootstrap_csv as _export_bootstrap_csv,
 )
@@ -58,12 +72,24 @@ from pylibs_stats.core.pipeline.correlations import (
     CorrelationMatrices,
     compute_correlation_matrices,
 )
-from pylibs_stats.core.pipeline.distributions import Distribution1D, Distribution2D
+from pylibs_stats.core.pipeline.distributions import (
+    Distribution1D,
+    Distribution2D,
+)
+from pylibs_stats.core.pipeline.distributions import (
+    compute_distribution_1d as _compute_distribution_1d,
+)
+from pylibs_stats.core.pipeline.distributions import (
+    compute_distribution_2d as _compute_distribution_2d,
+)
 from pylibs_stats.core.pipeline.metrics import (
+    METRIC_ALIASES,
     METRIC_NAMES,
     METRIC_NAMES_1D,
     METRIC_NAMES_2D,
+    MetricValues,
     feature_metric_values,
+    metric_identity_hashes,
 )
 from pylibs_stats.core.pipeline.regression import (
     AppliedRegression,
@@ -85,8 +111,17 @@ from pylibs_stats.core.pipeline.runner import PipelineBatchResult, PipelineResul
 from pylibs_stats.core.pipeline.runner import run_pipeline as _run_pipeline
 from pylibs_stats.core.pipeline.runner import run_pipeline_batch as _run_pipeline_batch
 from pylibs_stats.core.project.filename_scheme import DEFAULT_SCHEME, compile_scheme, parse_stem
+from pylibs_stats.core.project.location import (
+    DEFAULT_PROJECTS_DIRNAME,
+    resolve_project_root,
+)
 from pylibs_stats.core.project.project import Project
 from pylibs_stats.core.project.sample_properties import load_sample_properties
+from pylibs_stats.core.provenance import (
+    environment_hash,
+    environment_record,
+    file_sha256,
+)
 from pylibs_stats.core.reporting.applied_regression_report import build_applied_regression_report
 from pylibs_stats.core.reporting.correlations_report import TOP_N, build_correlations_report
 from pylibs_stats.core.reporting.regression_report import build_regression_report
@@ -96,7 +131,9 @@ from pylibs_stats.core.reporting.report import (
     generate_feature_maps,
 )
 
-DEFAULT_PROJECTS_DIR = Path("projects")
+# Kept as the documented default for the no-rule-matched case; the rules
+# themselves live in core.project.location.
+DEFAULT_PROJECTS_DIR = Path(DEFAULT_PROJECTS_DIRNAME)
 
 logger = get_logger(__name__)
 
@@ -282,6 +319,95 @@ def _feature_regression_from_arrays(
     )
 
 
+def _observed_metric_hashes(
+    store: ResultsStore, pairs: list[tuple[str, str]]
+) -> dict[str, str | None]:
+    """What the stored distributions of these (sample_id, feature_id) pairs
+    were actually computed by, per metric.
+
+    `None` for a metric whose pairs disagree -- a partially re-run project,
+    where some samples were processed under one definition and some under
+    another. Reporting that honestly is the point: a single hash would claim
+    a consistency the data does not have.
+    """
+    observed: dict[str, set[str]] = {}
+    for sample_id, feature_id in pairs:
+        for kind, getter in (
+            ("1d", store.get_distribution_1d_arrays),
+            ("2d", store.get_distribution_2d_arrays),
+        ):
+            arrays = getter(sample_id, feature_id)
+            if arrays is None:
+                continue
+            for name, digest in stamps.read_stamp(arrays[0].attrs, kind).metric_hashes.items():
+                observed.setdefault(name, set()).add(digest)
+    return {
+        name: (next(iter(digests)) if len(digests) == 1 else None)
+        for name, digests in observed.items()
+    }
+
+
+def _binning_attrs(attrs: Mapping[str, Any]) -> dict[str, Any]:
+    """The stored binning, for the `Distribution1D`/`Distribution2D` fields.
+
+    All four read back as None for a result written before 1.2.0, which is
+    what a report then shows -- "computed before this was recorded", not a
+    guess at what it probably was.
+    """
+    method = attrs.get("bin_range_method")
+    return {
+        "bin_range_method": str(cast(str, method)) if method is not None else None,
+        "bin_range_version": (
+            int(cast(int, attrs["bin_range_version"])) if "bin_range_version" in attrs else None
+        ),
+        "bin_range_hash": (
+            str(cast(str, attrs["bin_range_hash"])) if "bin_range_hash" in attrs else None
+        ),
+        "n_bins": int(cast(int, attrs["n_bins"])) if "n_bins" in attrs else None,
+    }
+
+
+def _read_metric_attrs(attrs: Mapping[str, Any], kind: str) -> MetricValues:
+    """Every stored metric of one kind, read by its CURRENT name.
+
+    Three things can be missing from a store written by an older version,
+    and all three have to degrade rather than raise, because the store is on
+    someone's disk and cannot be edited retroactively:
+
+    * a renamed metric -- found under its legacy name via METRIC_ALIASES;
+    * a metric that did not exist yet (1.2.0's bin-counts Gini) -- NaN, the
+      same value a 2D metric already takes for a non-ratio feature;
+    * anything a future version adds -- likewise NaN.
+
+    Reading legacy data is not the caller's fault, so this logs at INFO
+    rather than raising a DeprecationWarning (see `resolve_metric_name`).
+    """
+    names = METRIC_NAMES_1D if kind == "1d" else METRIC_NAMES_2D
+    values: dict[str, float] = {}
+    legacy_used: list[str] = []
+    missing: list[str] = []
+    for name in names:
+        if name in attrs:
+            values[name] = float(cast(float, attrs[name]))
+            continue
+        legacy = next((old for old, new in METRIC_ALIASES.items() if new == name), None)
+        if legacy is not None and legacy in attrs:
+            values[name] = float(cast(float, attrs[legacy]))
+            legacy_used.append(f"{legacy} -> {name}")
+            continue
+        values[name] = math.nan
+        missing.append(name)
+    if legacy_used:
+        logger.info("Read metrics stored under pre-1.2.0 names: %s", ", ".join(legacy_used))
+    if missing:
+        logger.info(
+            "Metrics not present in this stored result (reported as NaN): %s. "
+            "Re-run the pipeline for this sample to compute them.",
+            ", ".join(missing),
+        )
+    return MetricValues(values)
+
+
 def _applied_regression_from_arrays(
     sample_id: str, arrays: tuple[zarr.Array, zarr.Array, zarr.Array]
 ) -> AppliedRegression:
@@ -300,9 +426,10 @@ def _applied_regression_from_arrays(
     distribution = Distribution1D(
         counts=cast(np.ndarray, counts_array[:]),
         bin_edges=cast(np.ndarray, bin_edges_array[:]),
-        metrics={name: float(cast(float, attrs[name])) for name in METRIC_NAMES_1D},
+        metrics=_read_metric_attrs(attrs, "1d"),
         zero_count=int(cast(int, attrs["zero_count"])),
         fitted_params=fitted_params,
+        **_binning_attrs(attrs),
     )
     return AppliedRegression(
         sample_id=sample_id,
@@ -426,13 +553,78 @@ def format_permutation_mode(regression) -> str:
     return _format_permutation_mode(regression)
 
 
+class BinRangeMethodInfo(BaseModel):
+    """One registered bin range method, for display."""
+
+    name: str
+    version: int
+    params: dict[str, Any]
+    hash: str
+    is_default: bool
+
+
+def list_bin_range_methods() -> list[BinRangeMethodInfo]:
+    """Every registered bin range method, with the constants and hash that
+    define it. The hash is what enters a bin-dependent metric's identity, so
+    this is also how to check whether two projects were binned alike."""
+    return [
+        BinRangeMethodInfo(
+            name=spec.name,
+            version=spec.version,
+            params=dict(spec.params),
+            hash=bin_range_hash(spec),
+            is_default=spec.name == DEFAULT_BIN_RANGE_METHOD,
+        )
+        for spec in BIN_RANGE_METHODS.values()
+    ]
+
+
+def compute_distribution(
+    values: np.ndarray,
+    *,
+    n_bins: int = DEFAULT_N_BINS,
+    bin_range_method: str = DEFAULT_BIN_RANGE_METHOD,
+    numerator: np.ndarray | None = None,
+    denominator: np.ndarray | None = None,
+) -> MetricValues:
+    """Every metric of a plain array, with no project involved.
+
+    The whole `METRIC_NAMES` vocabulary for `values`, with the five 2D
+    metrics NaN unless both `numerator` and `denominator` are given (the
+    same convention `feature_metric_values` already uses for a non-ratio
+    feature). This is what the paper's simulation study calls: it needs the
+    metrics of generated samples, not of a processed acquisition, and
+    building a throwaway project per sample to get them would be absurd.
+
+    Passing only one side of a ratio raises rather than silently computing
+    half of it.
+    """
+    if (numerator is None) != (denominator is None):
+        raise DistributionError(
+            "Pass both numerator and denominator for the 2D metrics, or neither."
+        )
+    distribution_1d = _compute_distribution_1d(
+        values, n_bins=n_bins, bin_range_method=bin_range_method
+    )
+    distribution_2d = None
+    if numerator is not None and denominator is not None:
+        distribution_2d = _compute_distribution_2d(
+            numerator,
+            denominator,
+            "numerator",
+            "denominator",
+            n_bins=n_bins,
+            bin_range_method=bin_range_method,
+        )
+    return feature_metric_values(distribution_1d, distribution_2d)
+
+
 def create_project(
     project_name: str, root: Path | None = None, description: str | None = None
 ) -> ProjectConfig:
     """Get the project at `root` (default `./projects/<project_name>`), creating it
     if it doesn't exist yet. Never overwrites an existing project."""
-    if root is None:
-        root = DEFAULT_PROJECTS_DIR / project_name
+    root = resolve_project_root(project_name, root)
     project = Project.create(project_name=project_name, root=root, description=description)
     return project.config
 
@@ -463,8 +655,7 @@ def use_peak_table(
     actually changed, and `run_bootstrap` resets a run whose features moved,
     but only once `run_pipeline` has refreshed the features array it reads
     those hashes from."""
-    if project_root is None:
-        project_root = DEFAULT_PROJECTS_DIR / project_name
+    project_root = resolve_project_root(project_name, project_root)
     # load the project first, so calling this before create_project raises
     # ProjectError rather than dropping a CSV into an empty directory, and so
     # the copy is recorded in that project's own log
@@ -510,8 +701,7 @@ def add_sample(
     `compute_correlations`) and can be shared across several samples (e.g.
     ablation-layer samples of one physical sample); `sample_stem` stays a
     unique per-sample label used for report titles."""
-    if project_root is None:
-        project_root = DEFAULT_PROJECTS_DIR / project_name
+    project_root = resolve_project_root(project_name, project_root)
     project = Project.load(project_root)
     return project.add_sample(path, sample_name, sample_stem)
 
@@ -545,8 +735,7 @@ def add_samples_from_dir(
     Returns every registered sample. Registration goes through the same
     `add_sample` path, so re-running is idempotent."""
     pattern = compile_scheme(scheme)
-    if project_root is None:
-        project_root = DEFAULT_PROJECTS_DIR / project_name
+    project_root = resolve_project_root(project_name, project_root)
     directory = Path(directory)
     if not directory.is_dir():
         raise ProjectError(f"No such directory to add samples from: {directory}")
@@ -626,8 +815,7 @@ def add_feature(
     (`use_peak_table`, which must have run first): any peak-id-shaped token
     that isn't a known id is logged as an error, but registration still
     proceeds -- it doesn't raise."""
-    if project_root is None:
-        project_root = DEFAULT_PROJECTS_DIR / project_name
+    project_root = resolve_project_root(project_name, project_root)
     # load the project *before* the peak table: a missing project is the more
     # fundamental failure, and reporting "no peak table registered" for a root
     # that holds no project at all just sends you after the wrong thing
@@ -663,8 +851,7 @@ def add_element_features(
     The returned list and the summary log line both say what was actually
     registered."""
     elements = [element] if isinstance(element, str) else list(element)
-    if project_root is None:
-        project_root = DEFAULT_PROJECTS_DIR / project_name
+    project_root = resolve_project_root(project_name, project_root)
     # project before peak table, same reasoning as add_feature
     project = Project.load(project_root)
     table = load_project_peak_table(project_root)
@@ -703,11 +890,41 @@ def add_element_features(
     return features
 
 
+def relocate_samples(
+    project_name: str,
+    old_prefix: Path,
+    new_prefix: Path,
+    project_root: Path | None = None,
+) -> list[SampleConfig]:
+    """Repoint this project's samples from `old_prefix` to `new_prefix`.
+
+    Sample paths are absolute, so a project copied to another machine -- or
+    onto storage mounted at a different place -- still points at where its
+    raw files used to be. This rewrites that prefix in the registry. The
+    results in `results.zarr` are untouched: they travelled with the
+    project and are still valid; only the route back to the raw data moved.
+
+    Nothing is read or verified: a path that still does not exist fails at
+    the next pipeline run, naming it. Returns the samples that moved, which
+    is empty when no path starts with `old_prefix`.
+    """
+    project_root = resolve_project_root(project_name, project_root)
+    project = Project.load(project_root)
+    moved = project.relocate_samples(Path(old_prefix), Path(new_prefix))
+    logger.info(
+        "Repointed %d sample(s) of project %r from %s to %s",
+        len(moved),
+        project_name,
+        old_prefix,
+        new_prefix,
+    )
+    return moved
+
+
 def list_samples(project_name: str, project_root: Path | None = None) -> list[SampleConfig]:
     """List every sample registered with `project_name` (default root
     `./projects/<project_name>`), ordered by sample_id."""
-    if project_root is None:
-        project_root = DEFAULT_PROJECTS_DIR / project_name
+    project_root = resolve_project_root(project_name, project_root)
     project = Project.load(project_root)
     return sorted(project.registry.samples.values(), key=lambda sample: sample.sample_id)
 
@@ -715,8 +932,7 @@ def list_samples(project_name: str, project_root: Path | None = None) -> list[Sa
 def list_features(project_name: str, project_root: Path | None = None) -> list[FeatureConfig]:
     """List every feature registered with `project_name` (default root
     `./projects/<project_name>`), ordered by feature_id."""
-    if project_root is None:
-        project_root = DEFAULT_PROJECTS_DIR / project_name
+    project_root = resolve_project_root(project_name, project_root)
     project = Project.load(project_root)
     return sorted(project.registry.features.values(), key=lambda feature: feature.feature_id)
 
@@ -760,6 +976,7 @@ def run_pipeline(
     capdata: int | None = None,
     batchsize: int | None = None,
     n_processes: int = 1,
+    bin_range_method: str | None = None,
 ) -> PipelineResult:
     """Run every pipeline step (feature computation, spectrum statistics) for
     `sample_id`, streaming through its reader in batches, and write results
@@ -776,14 +993,18 @@ def run_pipeline(
     reader) -- for scaling across *samples* instead, see
     `run_pipeline_batch`, which deliberately does not nest with this
     parameter (see its own docstring)."""
-    if project_root is None:
-        project_root = DEFAULT_PROJECTS_DIR / project_name
+    project_root = resolve_project_root(project_name, project_root)
+    # Validated here, before the project is even opened: an unknown method
+    # should fail instantly with the registered names, not after a sample
+    # has been streamed.
+    get_bin_range_spec(bin_range_method or DEFAULT_BIN_RANGE_METHOD)
     return _run_pipeline(
         project_root=project_root,
         sample_id=sample_id,
         capdata=capdata,
         batchsize=batchsize,
         n_processes=n_processes,
+        bin_range_method=bin_range_method,
     )
 
 
@@ -796,6 +1017,7 @@ def run_pipeline_batch(
     n_processes: int = 1,
     worker_index: int = 0,
     n_workers: int = 1,
+    bin_range_method: str | None = None,
 ) -> PipelineBatchResult:
     """Run `run_pipeline` for every sample in `sample_ids` (default: every
     sample registered with `project_name`, default root
@@ -814,8 +1036,8 @@ def run_pipeline_batch(
     `n_processes=1` regardless of this call's own `n_processes` -- see
     `pipeline.runner.run_pipeline_batch`'s docstring for why the two axes of
     parallelism deliberately don't nest."""
-    if project_root is None:
-        project_root = DEFAULT_PROJECTS_DIR / project_name
+    project_root = resolve_project_root(project_name, project_root)
+    get_bin_range_spec(bin_range_method or DEFAULT_BIN_RANGE_METHOD)
     return _run_pipeline_batch(
         project_root=project_root,
         sample_ids=sample_ids,
@@ -824,6 +1046,7 @@ def run_pipeline_batch(
         n_processes=n_processes,
         worker_index=worker_index,
         n_workers=n_workers,
+        bin_range_method=bin_range_method,
     )
 
 
@@ -834,8 +1057,7 @@ def get_results(
     `<project_root>/results.zarr` (default root `./projects/<project_name>`).
     Raises `ResultsError` if the sample hasn't been processed yet -- run
     `run_pipeline` first."""
-    if project_root is None:
-        project_root = DEFAULT_PROJECTS_DIR / project_name
+    project_root = resolve_project_root(project_name, project_root)
     project = Project.load(project_root)
     project.get_sample(sample_id)
 
@@ -866,8 +1088,7 @@ def get_spectrum_stats(
     `<project_root>/results.zarr` (default root `./projects/<project_name>`).
     Raises `ResultsError` if the sample hasn't been processed yet -- run
     `run_pipeline` first."""
-    if project_root is None:
-        project_root = DEFAULT_PROJECTS_DIR / project_name
+    project_root = resolve_project_root(project_name, project_root)
     project = Project.load(project_root)
     project.get_sample(sample_id)
 
@@ -900,8 +1121,7 @@ def get_distribution_1d(
     `<project_root>/results.zarr` (default root `./projects/<project_name>`).
     Raises `ResultsError` if the sample hasn't been processed yet -- run
     `run_pipeline` first."""
-    if project_root is None:
-        project_root = DEFAULT_PROJECTS_DIR / project_name
+    project_root = resolve_project_root(project_name, project_root)
     project = Project.load(project_root)
     project.get_sample(sample_id)
 
@@ -924,9 +1144,10 @@ def get_distribution_1d(
     return Distribution1D(
         counts=cast(np.ndarray, counts_array[:]),
         bin_edges=cast(np.ndarray, bin_edges_array[:]),
-        metrics={name: float(cast(float, attrs[name])) for name in METRIC_NAMES_1D},
+        metrics=_read_metric_attrs(attrs, "1d"),
         zero_count=int(cast(int, attrs["zero_count"])),
         fitted_params=fitted_params,
+        **_binning_attrs(attrs),
     )
 
 
@@ -939,8 +1160,7 @@ def get_distribution_2d(
     `./projects/<project_name>`). Raises `ResultsError` if the sample hasn't
     been processed yet, or if `feature_id` isn't a ratio feature -- run
     `run_pipeline` first."""
-    if project_root is None:
-        project_root = DEFAULT_PROJECTS_DIR / project_name
+    project_root = resolve_project_root(project_name, project_root)
     project = Project.load(project_root)
     project.get_sample(sample_id)
 
@@ -967,11 +1187,12 @@ def get_distribution_2d(
         counts=cast(np.ndarray, counts_array[:]),
         bin_edges_num=cast(np.ndarray, bin_edges_num_array[:]),
         bin_edges_den=cast(np.ndarray, bin_edges_den_array[:]),
-        metrics={name: float(cast(float, attrs[name])) for name in METRIC_NAMES_2D},
+        metrics=_read_metric_attrs(attrs, "2d"),
         shannon_entropy=float(cast(float, attrs["shannon_entropy"])),
         display_counts=cast(np.ndarray, display_counts_array[:]),
         display_bin_edges_num=cast(np.ndarray, display_bin_edges_num_array[:]),
         display_bin_edges_den=cast(np.ndarray, display_bin_edges_den_array[:]),
+        **_binning_attrs(attrs),
         numerator_bounds=(
             float(cast(float, attrs["numerator_bound_min"])),
             float(cast(float, attrs["numerator_bound_max"])),
@@ -1007,8 +1228,7 @@ def compute_correlations(
 
     Raises `CorrelationError` if `csv_path` has no numeric columns at all."""
     logger.info("Computing correlations for project %r against %s", project_name, csv_path)
-    if project_root is None:
-        project_root = DEFAULT_PROJECTS_DIR / project_name
+    project_root = resolve_project_root(project_name, project_root)
     project = Project.load(project_root)
     store = ResultsStore(project_root / RESULTS_DIRNAME)
 
@@ -1019,10 +1239,21 @@ def compute_correlations(
         )
     feature_ids = sorted(project.registry.features)
 
+    # What the project's distributions currently say each metric is, so a
+    # stored fit can be reported as describing a definition that no longer
+    # exists. Nothing is refitted on this basis -- `compute_correlations` has
+    # never fitted anything, and `compute_regressions` already leaves
+    # invalidation to the user.
+    sample_ids = sorted(project.registry.samples)
+    current_hashes = _observed_metric_hashes(
+        store, [(sid, fid) for sid in sample_ids for fid in sorted(project.registry.features)]
+    )
+
     column_names: list[str] = []
     found_cells = 0
     missing_cells = 0
     missing_by_metric: Counter[str] = Counter()
+    stale_cells: list[str] = []
     for column_name in properties.column_names:
         pearson_r = np.full((len(feature_ids), len(METRIC_NAMES)), np.nan)
         r_squared = np.full((len(feature_ids), len(METRIC_NAMES)), np.nan)
@@ -1046,6 +1277,17 @@ def compute_correlations(
                 found_cells += 1
                 group_mean_x_array, _, _ = arrays
                 attrs = group_mean_x_array.attrs
+                stored_hash = attrs.get("metric_hash")
+                current_hash = current_hashes.get(metric_name)
+                if stored_hash is None:
+                    # No stamp at all: fitted before 1.2.0 recorded one, so it
+                    # can predate a metric's redefinition -- a values-Gini
+                    # fitted under version 1, say, over the mixed-sign values
+                    # that version 2's guard now rejects. Counted as stale
+                    # rather than waved through for lack of evidence.
+                    stale_cells.append(f"{column_name}/{metric_name}/{feature_id} (no stamp)")
+                elif current_hash is not None and stored_hash != current_hash:
+                    stale_cells.append(f"{column_name}/{metric_name}/{feature_id}")
                 pearson_r[i, j] = float(cast(float, attrs["pearson_r"]))
                 r_squared[i, j] = float(cast(float, attrs["r_squared"]))
                 mae[i, j] = float(cast(float, attrs["mae"]))
@@ -1064,6 +1306,22 @@ def compute_correlations(
             matrices.mae_p_value,
         )
         column_names.append(column_name)
+
+    if stale_cells:
+        shown = ", ".join(stale_cells[:5])
+        # warning, not info: unlike a missing cell, this one holds a number
+        # that looks current and is not -- it was fitted on a definition the
+        # project no longer uses.
+        logger.warning(
+            "%d correlation cell(s) come from regressions fitted on a metric definition that "
+            "has since changed: %s%s. Re-run COMPUTEREGRESSIONS to refit them; see %s for the "
+            "full list.",
+            len(stale_cells),
+            shown,
+            ", ..." if len(stale_cells) > 5 else "",
+            LOG_FILENAME,
+        )
+        logger.info("Stale correlation cells: %s", ", ".join(stale_cells))
 
     if missing_cells:
         breakdown = ", ".join(f"{name}: {count}" for name, count in missing_by_metric.most_common())
@@ -1106,8 +1364,7 @@ def get_correlations(
     Raises `CorrelationError` if that column hasn't been computed yet -- run
     `compute_correlations` first (also raised for a column computed before
     this codebase stored `mae`/`mae_p_value`, requiring a rerun)."""
-    if project_root is None:
-        project_root = DEFAULT_PROJECTS_DIR / project_name
+    project_root = resolve_project_root(project_name, project_root)
     Project.load(project_root)
 
     store = ResultsStore(project_root / RESULTS_DIRNAME)
@@ -1134,8 +1391,7 @@ def list_correlations(project_name: str, project_root: Path | None = None) -> li
     """List every external CSV column with computed correlations for
     `project_name` (default root `./projects/<project_name>`), ordered
     alphabetically."""
-    if project_root is None:
-        project_root = DEFAULT_PROJECTS_DIR / project_name
+    project_root = resolve_project_root(project_name, project_root)
     Project.load(project_root)
     store = ResultsStore(project_root / RESULTS_DIRNAME)
     return sorted(store.list_correlation_columns())
@@ -1166,8 +1422,7 @@ def generate_correlations_report(
     logger.info(
         "Generating correlations report for project %r, column %r", project_name, column_name
     )
-    if project_root is None:
-        project_root = DEFAULT_PROJECTS_DIR / project_name
+    project_root = resolve_project_root(project_name, project_root)
     project = Project.load(project_root)
     matrices = get_correlations(project_name, column_name, project_root)
 
@@ -1280,8 +1535,7 @@ def compute_regressions(
         csv_path,
         "all" if metric is None else metric,
     )
-    if project_root is None:
-        project_root = DEFAULT_PROJECTS_DIR / project_name
+    project_root = resolve_project_root(project_name, project_root)
     project = Project.load(project_root)
     store = ResultsStore(project_root / RESULTS_DIRNAME)
 
@@ -1302,6 +1556,7 @@ def compute_regressions(
     skipped_samples: list[str] = []
     metric_rows: list[np.ndarray] = []
     used_row_indices: list[int] = []
+    contributing_pairs: list[tuple[str, str]] = []
 
     for row_index, name in enumerate(properties.sample_names):
         sample_ids = sample_ids_by_name.get(name)
@@ -1343,6 +1598,7 @@ def compute_regressions(
                 row[feature_index] = [values[m] for m in metrics_to_fit]
 
             metric_rows.append(row)
+            contributing_pairs.extend((sample_id, fid) for fid in feature_ids)
             sample_ids_used.append(sample_id)
             sample_names_used.append(name)
             used_row_indices.append(row_index)
@@ -1371,6 +1627,7 @@ def compute_regressions(
         worker_index=worker_index,
         n_workers=n_workers,
         group_by_sample_name=group_by_sample_name,
+        metric_hashes=_observed_metric_hashes(store, contributing_pairs),
     )
 
     logger.info(
@@ -1428,8 +1685,7 @@ def get_regression_results(
     first."""
     if metric_name is not None and select is not None:
         raise RegressionError("metric_name and select are mutually exclusive.")
-    if project_root is None:
-        project_root = DEFAULT_PROJECTS_DIR / project_name
+    project_root = resolve_project_root(project_name, project_root)
     project = Project.load(project_root)
     store = ResultsStore(project_root / RESULTS_DIRNAME)
 
@@ -1473,8 +1729,7 @@ def list_regressions(project_name: str, project_root: Path | None = None) -> lis
     """List every external CSV column with computed regressions for
     `project_name` (default root `./projects/<project_name>`), ordered
     alphabetically."""
-    if project_root is None:
-        project_root = DEFAULT_PROJECTS_DIR / project_name
+    project_root = resolve_project_root(project_name, project_root)
     Project.load(project_root)
     store = ResultsStore(project_root / RESULTS_DIRNAME)
     return sorted(store.list_regression_columns())
@@ -1510,8 +1765,7 @@ def generate_regression_report(
     every `select` pair, if given) hasn't been computed yet -- run
     `compute_regressions` first."""
     logger.info("Generating regression report for project %r, column %r", project_name, column_name)
-    if project_root is None:
-        project_root = DEFAULT_PROJECTS_DIR / project_name
+    project_root = resolve_project_root(project_name, project_root)
     project = Project.load(project_root)
     regressions = get_regression_results(
         project_name,
@@ -1581,8 +1835,7 @@ def apply_regressions(
     if select is not None and select_features is not None:
         raise RegressionError("select and select_features are mutually exclusive.")
     logger.info("Applying regressions for sample %r in project %r", sample_id, project_name)
-    if project_root is None:
-        project_root = DEFAULT_PROJECTS_DIR / project_name
+    project_root = resolve_project_root(project_name, project_root)
     project = Project.load(project_root)
     project.get_sample(sample_id)
     store = ResultsStore(project_root / RESULTS_DIRNAME)
@@ -1723,8 +1976,7 @@ def get_applied_regression_results(
     `apply_regressions`'s own `select`, and for the same reason -- this
     function can span several columns at once). Raises `ResultsError` if
     nothing has been applied yet -- run `apply_regressions` first."""
-    if project_root is None:
-        project_root = DEFAULT_PROJECTS_DIR / project_name
+    project_root = resolve_project_root(project_name, project_root)
     project = Project.load(project_root)
     project.get_sample(sample_id)
     store = ResultsStore(project_root / RESULTS_DIRNAME)
@@ -1776,8 +2028,7 @@ def list_applied_regressions(
     """List every external CSV column with applied regressions for
     `sample_id` (default root `./projects/<project_name>`), ordered
     alphabetically."""
-    if project_root is None:
-        project_root = DEFAULT_PROJECTS_DIR / project_name
+    project_root = resolve_project_root(project_name, project_root)
     project = Project.load(project_root)
     project.get_sample(sample_id)
     store = ResultsStore(project_root / RESULTS_DIRNAME)
@@ -1810,8 +2061,7 @@ def generate_applied_regression_report(
     logger.info(
         "Generating applied regression report for project %r, sample %r", project_name, sample_id
     )
-    if project_root is None:
-        project_root = DEFAULT_PROJECTS_DIR / project_name
+    project_root = resolve_project_root(project_name, project_root)
     project = Project.load(project_root)
     sample = project.get_sample(sample_id)
     applied = get_applied_regression_results(project_name, sample_id, project_root, select=select)
@@ -1876,8 +2126,7 @@ def generate_feature_report(
     every feature map into `<project_root>/reports/<sample_id>_features.pdf`
     -- pure matplotlib, no LaTeX needed."""
     logger.info("Generating feature report for project %r, sample %r", project_name, sample_id)
-    if project_root is None:
-        project_root = DEFAULT_PROJECTS_DIR / project_name
+    project_root = resolve_project_root(project_name, project_root)
     project = Project.load(project_root)
     sample = project.get_sample(sample_id)
     results = get_results(project_name, sample_id, project_root)
@@ -1953,13 +2202,175 @@ def generate_feature_report(
     return result
 
 
+class ProjectHashes(BaseModel):
+    """Everything that identifies a project's inputs and its stored results.
+
+    Deterministic and independent of where the project is: a Snakemake rule
+    can use `project_hash` as a param or write it to an output file, and a
+    `result_hash` as the key for one (sample, feature, metric) cell.
+    """
+
+    project_name: str
+    environment_hash: str
+    registry_hash: str
+    peak_table_hash: str | None
+    feature_hashes: dict[str, str]
+    metric_hashes: dict[str, str]
+    result_hashes: dict[str, str | None]
+    project_hash: str
+
+
+def _result_hash(payload: dict[str, Any]) -> str | None:
+    """A cell's derived hash, or None when an input is missing.
+
+    Derived at READ time from stamps already on disk, never stored: a second
+    copy could disagree with the values it describes, and this has no
+    staleness semantics of its own.
+    """
+    if any(value is None for value in payload.values()):
+        return None
+    return content_hash(payload)
+
+
+def project_hashes(project_name: str, project_root: Path | None = None) -> ProjectHashes:
+    """Identity of this project's inputs, definitions and stored results.
+
+    `result_hashes` holds one entry per stored (sample, feature, metric)
+    cell, each derived from that cell's feature identity hash, its metric
+    identity hash and the sample's `raw_sha256` -- plus the bootstrap
+    config's identity for a bootstrap cell. So a cell's hash changes if and
+    only if its raw data, its feature/peak definition or its metric
+    definition changed, which is exactly the condition a pipeline runner
+    should re-run on.
+
+    The feature hash is deliberately not folded into the metric hash
+    anywhere else (see `metrics.metric_identity_hash`); the two are combined
+    only here, at read time.
+
+    A cell whose sample has no `raw_sha256` -- processed before 1.2.0 and
+    not re-run since -- reports None rather than a hash computed over a
+    hole.
+    """
+    project_root = resolve_project_root(project_name, project_root)
+    project = Project.load(project_root)
+    store = ResultsStore(project_root / RESULTS_DIRNAME)
+    registry = project.registry
+
+    samples = {
+        sample_id: sample.raw_sha256 for sample_id, sample in sorted(registry.samples.items())
+    }
+    feature_expressions = {
+        feature_id: config.expression for feature_id, config in sorted(registry.features.items())
+    }
+    bootstrap_identities = {
+        bootstrap_id: [
+            config.method,
+            config.npix,
+            config.pct,
+            config.base_seed,
+            config.shuffle,
+            config.bin_range_method,
+        ]
+        for bootstrap_id, config in sorted(registry.bootstrap_configs.items())
+    }
+    registry_hash = content_hash(
+        {
+            "samples": samples,
+            "features": feature_expressions,
+            "bootstrap_configs": bootstrap_identities,
+        }
+    )
+
+    peak_table_path = project_root / PEAK_TABLE_FILENAME
+    peak_table_hash = file_sha256(peak_table_path) if peak_table_path.is_file() else None
+
+    feature_hashes: dict[str, str] = {}
+    if peak_table_hash is not None:
+        peak_table = load_project_peak_table(project_root)
+        feature_hashes = {
+            feature_id: feature_identity_hash(config.expression, peak_table)
+            for feature_id, config in sorted(registry.features.items())
+        }
+
+    metric_hashes = metric_identity_hashes(BinningIdentity(), "all")
+
+    result_hashes: dict[str, str | None] = {}
+    for sample_id, raw_sha256 in samples.items():
+        for feature_id in feature_expressions:
+            for kind, getter in (
+                ("1d", store.get_distribution_1d_arrays),
+                ("2d", store.get_distribution_2d_arrays),
+            ):
+                arrays = getter(sample_id, feature_id)
+                if arrays is None:
+                    continue
+                attrs = arrays[0].attrs
+                stamp = stamps.read_stamp(attrs, kind)
+                feature_hash = attrs.get("feature_hash")
+                for metric_name, metric_hash in stamp.metric_hashes.items():
+                    key = f"{sample_id}/{feature_id}/{metric_name}"
+                    result_hashes[key] = _result_hash(
+                        {
+                            "sample_id": sample_id,
+                            "feature_hash": feature_hash,
+                            "metric_name": metric_name,
+                            "metric_hash": metric_hash,
+                            "raw_sha256": raw_sha256,
+                        }
+                    )
+        for bootstrap_id, identity in bootstrap_identities.items():
+            arrays = store.get_bootstrap_arrays(sample_id, bootstrap_id)
+            if arrays is None:
+                continue
+            attrs = arrays[0].attrs
+            stamp = stamps.read_stamp(attrs, "all")
+            stored_feature_hashes = cast(dict, attrs.get("feature_hashes", {}))
+            for feature_id in feature_expressions:
+                for metric_name, metric_hash in stamp.metric_hashes.items():
+                    key = f"{sample_id}/{bootstrap_id}/{feature_id}/{metric_name}"
+                    result_hashes[key] = _result_hash(
+                        {
+                            "sample_id": sample_id,
+                            "bootstrap_id": bootstrap_id,
+                            # the config's IDENTITY, not n_iterations: growing
+                            # a run in place is not a different run, and the
+                            # registry's own identity rule says so too
+                            "config_identity": identity,
+                            "feature_hash": stored_feature_hashes.get(feature_id),
+                            "metric_name": metric_name,
+                            "metric_hash": metric_hash,
+                            "raw_sha256": raw_sha256,
+                        }
+                    )
+
+    record = environment_record()
+    env_hash = environment_hash(record)
+    return ProjectHashes(
+        project_name=project_name,
+        environment_hash=env_hash,
+        registry_hash=registry_hash,
+        peak_table_hash=peak_table_hash,
+        feature_hashes=feature_hashes,
+        metric_hashes=metric_hashes,
+        result_hashes=result_hashes,
+        project_hash=content_hash(
+            {
+                "registry_hash": registry_hash,
+                "peak_table_hash": peak_table_hash,
+                "feature_hashes": feature_hashes,
+                "metric_hashes": metric_hashes,
+                "result_hashes": result_hashes,
+            }
+        ),
+    )
+
+
 def inspect_sample(
     project_name: str, sample_id: str, project_root: Path | None = None
 ) -> SampleInspection:
     """Open sample `sample_id`'s raw data file (reader chosen by file extension)
     and report basic info: scan/pixel counts and wavelength range."""
-    if project_root is None:
-        project_root = DEFAULT_PROJECTS_DIR / project_name
+    project_root = resolve_project_root(project_name, project_root)
     project = Project.load(project_root)
     sample = project.get_sample(sample_id)
     reader = get_reader(sample.path)
@@ -1984,6 +2395,7 @@ def add_bootstrap_config(
     base_seed: int = 0,
     shuffle: bool = False,
     project_root: Path | None = None,
+    bin_range_method: str = DEFAULT_BIN_RANGE_METHOD,
 ) -> BootstrapConfig:
     """Get the bootstrap config for (method, npix-or-pct, base_seed, shuffle)
     on project `project_name` (default root `./projects/<project_name>`),
@@ -2004,10 +2416,12 @@ def add_bootstrap_config(
         side = math.isqrt(npix)
         if side * side != npix:
             raise BootstrapError(f"method='local' requires npix to be a perfect square, got {npix}")
-    if project_root is None:
-        project_root = DEFAULT_PROJECTS_DIR / project_name
+    project_root = resolve_project_root(project_name, project_root)
     project = Project.load(project_root)
-    return project.add_bootstrap_config(method, npix, pct, n_iterations, base_seed, shuffle)
+    get_bin_range_spec(bin_range_method)
+    return project.add_bootstrap_config(
+        method, npix, pct, n_iterations, base_seed, shuffle, bin_range_method
+    )
 
 
 def extend_bootstrap_config(
@@ -2019,8 +2433,7 @@ def extend_bootstrap_config(
     called while a run against `bootstrap_id` is concurrently executing.
     Raises `BootstrapError` if `n_iterations` isn't strictly greater than the
     current value."""
-    if project_root is None:
-        project_root = DEFAULT_PROJECTS_DIR / project_name
+    project_root = resolve_project_root(project_name, project_root)
     project = Project.load(project_root)
     return project.extend_bootstrap_config(bootstrap_id, n_iterations)
 
@@ -2030,8 +2443,7 @@ def list_bootstrap_configs(
 ) -> list[BootstrapConfig]:
     """List every bootstrap config registered with `project_name` (default
     root `./projects/<project_name>`), ordered by bootstrap_id."""
-    if project_root is None:
-        project_root = DEFAULT_PROJECTS_DIR / project_name
+    project_root = resolve_project_root(project_name, project_root)
     project = Project.load(project_root)
     return sorted(project.registry.bootstrap_configs.values(), key=lambda c: c.bootstrap_id)
 
@@ -2071,8 +2483,7 @@ def run_bootstrap(
     If `save_csv` is set, also exports every iteration's metrics to
     `<project_root>/exports/<sample_id>_<bootstrap_id>.csv` (see
     `export_bootstrap_csv` to re-export standalone, without rerunning)."""
-    if project_root is None:
-        project_root = DEFAULT_PROJECTS_DIR / project_name
+    project_root = resolve_project_root(project_name, project_root)
     if n_iterations is not None:
         project = Project.load(project_root)
         config = project.get_bootstrap_config(bootstrap_id)
@@ -2096,8 +2507,7 @@ def get_bootstrap_progress(
     """Read back (n_done, n_iterations) for `bootstrap_id` on `sample_id`
     (default root `./projects/<project_name>`). Raises `BootstrapError` if
     that run hasn't been started yet -- run `run_bootstrap` first."""
-    if project_root is None:
-        project_root = DEFAULT_PROJECTS_DIR / project_name
+    project_root = resolve_project_root(project_name, project_root)
     Project.load(project_root)
     store = ResultsStore(project_root / RESULTS_DIRNAME)
     progress = store.get_bootstrap_progress(sample_id, bootstrap_id)
@@ -2119,8 +2529,7 @@ def get_bootstrap_results(
     `sample_id` (default root `./projects/<project_name>`), plus which
     iterations are actually done (`completed`). Raises `BootstrapError` if
     that run hasn't been started yet -- run `run_bootstrap` first."""
-    if project_root is None:
-        project_root = DEFAULT_PROJECTS_DIR / project_name
+    project_root = resolve_project_root(project_name, project_root)
     Project.load(project_root)
     store = ResultsStore(project_root / RESULTS_DIRNAME)
     arrays = store.get_bootstrap_arrays(sample_id, bootstrap_id)
@@ -2152,8 +2561,7 @@ def export_bootstrap_csv(
     anything (see `run_bootstrap`'s own `save_csv` to export automatically
     right after running). Raises `BootstrapError` if that run hasn't been
     started yet."""
-    if project_root is None:
-        project_root = DEFAULT_PROJECTS_DIR / project_name
+    project_root = resolve_project_root(project_name, project_root)
     project = Project.load(project_root)
     store = ResultsStore(project_root / RESULTS_DIRNAME)
     arrays = store.get_bootstrap_arrays(sample_id, bootstrap_id)
@@ -2187,8 +2595,7 @@ def get_bootstrap_status(
     """Per-sample progress for one registered bootstrap config, across every
     sample that has any results for it (default root
     `./projects/<project_name>`)."""
-    if project_root is None:
-        project_root = DEFAULT_PROJECTS_DIR / project_name
+    project_root = resolve_project_root(project_name, project_root)
     project = Project.load(project_root)
     store = ResultsStore(project_root / RESULTS_DIRNAME)
     status: dict[str, BootstrapProgress] = {}
@@ -2215,8 +2622,7 @@ def pack_project(
     sidecar -- still randomly readable via zarr's own `ZipStore`, no unpack
     step needed. Non-destructive: the original directory is left untouched;
     delete it yourself once `verify_pack` confirms the archive is good."""
-    if project_root is None:
-        project_root = DEFAULT_PROJECTS_DIR / project_name
+    project_root = resolve_project_root(project_name, project_root)
     if out_path is None:
         out_path = project_root / f"{RESULTS_DIRNAME}.zip"
     return _pack_results(project_root / RESULTS_DIRNAME, out_path, project_name)
@@ -2246,16 +2652,14 @@ def pack_snapshot(project_name: str, project_root: Path | None = None) -> PackRe
     multi-machine workflow: pack a snapshot after each meaningful bit of
     progress, `use_snapshot` it elsewhere to keep working from exactly that
     state."""
-    if project_root is None:
-        project_root = DEFAULT_PROJECTS_DIR / project_name
+    project_root = resolve_project_root(project_name, project_root)
     return _pack_snapshot_results(project_root, project_name, _new_timestamp())
 
 
 def list_snapshots(project_name: str, project_root: Path | None = None) -> list[PackManifest]:
     """Every snapshot packed for this project (default root
     `./projects/<project_name>`), sorted by `packed_at_utc`."""
-    if project_root is None:
-        project_root = DEFAULT_PROJECTS_DIR / project_name
+    project_root = resolve_project_root(project_name, project_root)
     return _list_manifests(project_root / SNAPSHOTS_DIRNAME)
 
 
@@ -2272,6 +2676,5 @@ def use_snapshot(
     `results.zarr` already exists and `force` isn't set -- pack your current
     state first (`pack_snapshot`) if you want to keep it, or pass
     `force=True` to discard it."""
-    if project_root is None:
-        project_root = DEFAULT_PROJECTS_DIR / project_name
+    project_root = resolve_project_root(project_name, project_root)
     return _use_snapshot_results(project_root, timestamp, force)

@@ -26,12 +26,17 @@ plain functions here -- just called explicitly, in dependency order, by
 """
 
 import math
+import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Literal
 
 import numpy as np
 
+from pylibs_stats.core.exceptions import MetricRegistryError
+from pylibs_stats.core.hashing import content_hash
 from pylibs_stats.core.logging import get_logger
+from pylibs_stats.core.pipeline.bin_range import BinningIdentity, bin_range_hash
 
 logger = get_logger(__name__)
 
@@ -58,6 +63,19 @@ def gini_index(values: np.ndarray) -> float:
     reported as NaN rather than a misleading negative number."""
     if values.size == 0:
         return 1.0
+    if float(np.min(values)) < 0:
+        # Guard the INPUT, not just the result. A mixed-sign array can
+        # produce a perfectly innocent-looking number -- [-1, 2] gives 1.5,
+        # [-0.5, 0.2, 3, 4] gives 0.61 -- which is not a Gini coefficient of
+        # anything. Only the negative-result case used to be caught, so those
+        # two passed straight through into stored results and reports.
+        logger.info(
+            "gini_index received negative input (min %.6g) -- the Gini index is only "
+            "defined for non-negative values, so this usually means the underlying "
+            "feature can itself be negative (e.g. a log-ratio below 1); returning NaN.",
+            float(np.min(values)),
+        )
+        return math.nan
     sorted_values = np.sort(values)
     n = sorted_values.size
     total = sorted_values.sum()
@@ -245,7 +263,11 @@ MetricAdapter1D = Callable[[MetricContext1D], float | None]
 MetricAdapter2D = Callable[[MetricContext2D], float | None]
 
 METRICS_1D: dict[str, MetricAdapter1D] = {
-    "Gini index": lambda ctx: gini_index(ctx.x),
+    # The two populations, named so that a stored value says which it is.
+    # `ctx.x` is every finite per-scan value; `ctx.counts` is the histogram.
+    "1D Gini index (values)": lambda ctx: gini_index(ctx.x),
+    # float64 so both Ginis take one dtype path: np.histogram returns ints.
+    "1D Gini index (counts)": lambda ctx: gini_index(ctx.counts.astype(np.float64)),
     "1D Shannon entropy": lambda ctx: shannon_entropy(ctx.counts),
     "c-KL divergence (vs. normal)": lambda ctx: kl_divergence_normal(ctx.mean, ctx.std),
 }
@@ -262,40 +284,244 @@ METRICS_2D: dict[str, MetricAdapter2D] = {
 
 
 # ---------------------------------------------------------------------------
-# Name vocabulary
+# Name vocabulary and metric identity
 # ---------------------------------------------------------------------------
 
-# The 12 metrics every feature has (from its Distribution1D).
-METRIC_NAMES_1D: list[str] = [
-    "Mean",
-    "Median",
-    "Mode",
-    "Standard deviation",
-    "Gini index",
-    "1D Shannon entropy",
-    "Maximum value",
-    "Minimum value",
-    "Count at mean",
-    "Count at median",
-    "Count at mode",
-    "c-KL divergence (vs. normal)",
-]
 
-# The 5 metrics only a ratio feature has (from its Distribution2D).
-METRIC_NAMES_2D: list[str] = [
-    "2D Gini index",
-    "2D Shannon entropy",
-    "Pearson-CR",
-    "c-KL divergence",
-    "d-KL divergence",
-]
+@dataclass(frozen=True)
+class MetricSpec:
+    """What a metric is, for the purpose of deciding whether a stored value
+    of it is still valid."""
 
+    name: str  # display name, and the key in `metrics: dict[str, float]`
+    version: int  # bump whenever the output can change for the same input
+    kind: Literal["1d", "2d"]
+    depends_on_bins: bool  # n_bins changes its value
+    depends_on_range: bool  # the bin range method changes its value
+
+
+# Declaration order IS storage order: the bootstrap results array's last axis
+# is indexed by position in METRIC_NAMES. Readers align by the array's own
+# stored `metric_names`, never by this list (see core.pipeline.bootstrap),
+# but the order still only gets written down once, here.
+#
+# `depends_on_bins`/`depends_on_range` say what a metric is computed FROM.
+# Anything reading `ctx.counts` depends on both: the histogram's resolution
+# and the range it spans. Anything reading `ctx.x` (raw per-scan values)
+# depends on neither. Every 2D metric is range-independent because the joint
+# and marginal histograms span the full min..max range whatever the method --
+# 1.2.0 leaves that alone deliberately, and `_validate_registry` asserts it
+# rather than trusting anyone to remember.
+METRIC_SPECS: tuple[MetricSpec, ...] = (
+    MetricSpec("Mean", 1, "1d", False, False),
+    MetricSpec("Median", 1, "1d", False, False),
+    MetricSpec("Mode", 1, "1d", True, True),
+    MetricSpec("Standard deviation", 1, "1d", False, False),
+    # v2: 1.1.0's "Gini index" under a name that says which population it is
+    # computed over, plus the negative-input guard below.
+    MetricSpec("1D Gini index (values)", 2, "1d", False, False),
+    # New in 1.2.0. What the companion paper describes, and what the code was
+    # believed to compute: inequality across the histogram's bins.
+    MetricSpec("1D Gini index (counts)", 1, "1d", True, True),
+    MetricSpec("1D Shannon entropy", 1, "1d", True, True),
+    MetricSpec("Maximum value", 1, "1d", False, False),
+    MetricSpec("Minimum value", 1, "1d", False, False),
+    MetricSpec("Count at mean", 1, "1d", True, True),
+    MetricSpec("Count at median", 1, "1d", True, True),
+    MetricSpec("Count at mode", 1, "1d", True, True),
+    MetricSpec("c-KL divergence (vs. normal)", 1, "1d", False, False),
+    MetricSpec("2D Gini index", 1, "2d", True, False),
+    MetricSpec("2D Shannon entropy", 1, "2d", True, False),
+    MetricSpec("Pearson-CR", 1, "2d", True, False),
+    MetricSpec("c-KL divergence", 1, "2d", False, False),
+    MetricSpec("d-KL divergence", 1, "2d", True, False),
+)
+
+SPEC_BY_NAME: dict[str, MetricSpec] = {spec.name: spec for spec in METRIC_SPECS}
+
+METRIC_NAMES_1D: list[str] = [s.name for s in METRIC_SPECS if s.kind == "1d"]
+METRIC_NAMES_2D: list[str] = [s.name for s in METRIC_SPECS if s.kind == "2d"]
 METRIC_NAMES: list[str] = METRIC_NAMES_1D + METRIC_NAMES_2D
 
+# Metrics `distributions.py` computes explicitly, in dependency order, rather
+# than through METRICS_1D (see the module docstring). Declared so that
+# `_validate_registry` can prove every spec has a producer.
+DESCRIPTIVE_METRIC_NAMES: frozenset[str] = frozenset(
+    {
+        "Mean",
+        "Median",
+        "Mode",
+        "Standard deviation",
+        "Maximum value",
+        "Minimum value",
+        "Count at mean",
+        "Count at median",
+        "Count at mode",
+    }
+)
 
-def feature_metric_values(
-    distribution_1d: object, distribution_2d: object | None
-) -> dict[str, float]:
+# Read-only: a legacy name resolves to its current one, never the reverse.
+# Nothing ever WRITES a legacy name. Removed in 1.3.0.
+METRIC_ALIASES: dict[str, str] = {"Gini index": "1D Gini index (values)"}
+
+# What 1.1.0 computed, frozen. Used only to synthesize the stamp a pre-1.2.0
+# result would have carried, so staleness can be decided for stores written
+# before stamps existed. Never add to this: it is history, not configuration.
+METRIC_SPECS_1_1_0: tuple[MetricSpec, ...] = (
+    MetricSpec("Mean", 1, "1d", False, False),
+    MetricSpec("Median", 1, "1d", False, False),
+    MetricSpec("Mode", 1, "1d", True, True),
+    MetricSpec("Standard deviation", 1, "1d", False, False),
+    MetricSpec("1D Gini index (values)", 1, "1d", False, False),  # was "Gini index"
+    MetricSpec("1D Shannon entropy", 1, "1d", True, True),
+    MetricSpec("Maximum value", 1, "1d", False, False),
+    MetricSpec("Minimum value", 1, "1d", False, False),
+    MetricSpec("Count at mean", 1, "1d", True, True),
+    MetricSpec("Count at median", 1, "1d", True, True),
+    MetricSpec("Count at mode", 1, "1d", True, True),
+    MetricSpec("c-KL divergence (vs. normal)", 1, "1d", False, False),
+    MetricSpec("2D Gini index", 1, "2d", True, False),
+    MetricSpec("2D Shannon entropy", 1, "2d", True, False),
+    MetricSpec("Pearson-CR", 1, "2d", True, False),
+    MetricSpec("c-KL divergence", 1, "2d", False, False),
+    MetricSpec("d-KL divergence", 1, "2d", True, False),
+)
+
+
+def _validate_registry() -> None:
+    """Fail at import if the registry cannot account for itself.
+
+    Each check exists because the thing it forbids used to be possible: a
+    name list that drifted from the adapters, a metric with no version, a 2D
+    metric claiming to depend on a range that never reaches it.
+    """
+    names = [spec.name for spec in METRIC_SPECS]
+    if len(names) != len(set(names)):
+        raise MetricRegistryError("two metrics share a name")
+    for legacy, target in METRIC_ALIASES.items():
+        if legacy in SPEC_BY_NAME:
+            raise MetricRegistryError(f"alias {legacy!r} shadows a live metric")
+        if target not in SPEC_BY_NAME:
+            raise MetricRegistryError(f"alias {legacy!r} points at unknown metric {target!r}")
+    produced_1d = set(METRICS_1D) | DESCRIPTIVE_METRIC_NAMES
+    if set(METRIC_NAMES_1D) != produced_1d:
+        raise MetricRegistryError(
+            f"1D specs and producers disagree: {set(METRIC_NAMES_1D) ^ produced_1d}"
+        )
+    if set(METRIC_NAMES_2D) != set(METRICS_2D):
+        raise MetricRegistryError(
+            f"2D specs and producers disagree: {set(METRIC_NAMES_2D) ^ set(METRICS_2D)}"
+        )
+    for spec in METRIC_SPECS:
+        if spec.kind == "2d" and spec.depends_on_range:
+            raise MetricRegistryError(
+                f"{spec.name!r} claims to depend on the bin range, but the joint and "
+                "marginal histograms span the full min..max range whatever the method"
+            )
+
+
+_validate_registry()
+
+
+def metric_identity_hash(spec: MetricSpec, binning: BinningIdentity) -> str:
+    """What a stored value of this metric was computed by.
+
+    Carries the binning only where the metric actually depends on it, so
+    `Mean`'s hash is invariant to `n_bins` and to the range method while
+    `1D Shannon entropy`'s moves with both. The feature's own identity hash
+    is deliberately NOT folded in: the two are orthogonal, so a peak
+    redefinition invalidates features without touching metrics and a metric
+    version bump invalidates metrics without touching features. They are
+    combined only when `api.project_hashes` derives a per-cell result hash.
+    """
+    payload: dict[str, object] = {
+        "name": spec.name,
+        "version": spec.version,
+        "kind": spec.kind,
+    }
+    if spec.depends_on_bins:
+        payload["n_bins"] = binning.n_bins
+    if spec.depends_on_range:
+        payload["bin_range_hash"] = bin_range_hash(binning.bin_range)
+    return content_hash(payload)
+
+
+def specs_of_kind(kind: str) -> tuple[MetricSpec, ...]:
+    """Specs of one kind, or of both when `kind == "all"`.
+
+    A bootstrap run needs "all": one iteration computes a feature's 1D and
+    2D metrics together into one row, so its stamp covers both. An unknown
+    kind raises rather than returning nothing -- a silently empty result
+    would make every staleness comparison against it vacuously true.
+    """
+    if kind == "all":
+        return METRIC_SPECS
+    if kind not in {"1d", "2d"}:
+        raise MetricRegistryError(f"Unknown metric kind {kind!r}; expected '1d', '2d' or 'all'.")
+    return tuple(spec for spec in METRIC_SPECS if spec.kind == kind)
+
+
+def metric_identity_hashes(binning: BinningIdentity, kind: str) -> dict[str, str]:
+    """`{name: hash}` for every metric of one kind under `binning`."""
+    return {spec.name: metric_identity_hash(spec, binning) for spec in specs_of_kind(kind)}
+
+
+def metric_versions(kind: str) -> dict[str, int]:
+    return {spec.name: spec.version for spec in specs_of_kind(kind)}
+
+
+def resolve_metric_name(name: str, *, warn: bool = True) -> str:
+    """Current name for `name`, resolving a legacy spelling.
+
+    `warn=True` where the caller's own code or arguments supplied the name
+    (a DeprecationWarning is actionable then); `warn=False` where a legacy
+    name merely arrived from stored data, which the user cannot fix by
+    editing anything.
+    """
+    target = METRIC_ALIASES.get(name)
+    if target is None:
+        return name
+    if warn:
+        warnings.warn(
+            f"Metric {name!r} is now {target!r}, and will stop resolving in 1.3.0. "
+            "In 1.1.0 it was computed over raw per-scan values; "
+            f"{'1D Gini index (counts)'!r} is the bin-counts version the paper describes.",
+            DeprecationWarning,
+            stacklevel=3,
+        )
+    return target
+
+
+class MetricValues(dict[str, float]):
+    """A metrics dict that still answers to 1.1.0's metric names.
+
+    Scripts in the wild -- the paper's own Zenodo deposit among them -- index
+    this dict by literal name. A rename would break them silently at the
+    worst possible moment, so a legacy key resolves to its current one and
+    warns. Lookups of unknown names still raise KeyError as a dict should.
+    """
+
+    def __missing__(self, key: str) -> float:
+        target = METRIC_ALIASES.get(key)
+        if target is not None and dict.__contains__(self, target):
+            resolve_metric_name(key)
+            return dict.__getitem__(self, target)
+        raise KeyError(key)
+
+    def __contains__(self, key: object) -> bool:
+        if dict.__contains__(self, key):
+            return True
+        target = METRIC_ALIASES.get(key) if isinstance(key, str) else None
+        return target is not None and dict.__contains__(self, target)
+
+    def get(self, key: str, default: float | None = None) -> float | None:  # type: ignore[override]
+        try:
+            return self[key]
+        except KeyError:
+            return default
+
+
+def feature_metric_values(distribution_1d: object, distribution_2d: object | None) -> MetricValues:
     """One value per name in `METRIC_NAMES` for a single (feature, sample)
     pair. `distribution_1d`/`distribution_2d` are `distributions.
     Distribution1D`/`Distribution2D` (typed there, not here, to avoid a
@@ -305,6 +531,6 @@ def feature_metric_values(
     `distribution_2d` is None (the feature isn't a ratio)."""
     values_1d: dict[str, float] = distribution_1d.metrics  # type: ignore[attr-defined]
     if distribution_2d is None:
-        return {**values_1d, **dict.fromkeys(METRIC_NAMES_2D, math.nan)}
+        return MetricValues({**values_1d, **dict.fromkeys(METRIC_NAMES_2D, math.nan)})
     values_2d: dict[str, float] = distribution_2d.metrics  # type: ignore[attr-defined]
-    return {**values_1d, **values_2d}
+    return MetricValues({**values_1d, **values_2d})

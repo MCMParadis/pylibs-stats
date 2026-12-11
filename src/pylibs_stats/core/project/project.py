@@ -2,6 +2,8 @@ from pathlib import Path
 
 from pylibs_stats.core.config import BootstrapConfig, FeatureConfig, ProjectConfig, SampleConfig
 from pylibs_stats.core.logging import configure_project_logging
+from pylibs_stats.core.pipeline.bin_range import DEFAULT_BIN_RANGE_METHOD
+from pylibs_stats.core.project.location import warn_if_network_filesystem
 from pylibs_stats.core.project.registry import Registry
 
 
@@ -22,6 +24,7 @@ class Project:
     def load(cls, root: Path) -> "Project":
         registry = Registry.load(root)
         configure_project_logging(root)
+        warn_if_network_filesystem(root)
         return cls(registry.config, registry)
 
     def add_sample(
@@ -50,10 +53,14 @@ class Project:
         n_iterations: int = 100,
         base_seed: int = 0,
         shuffle: bool = False,
+        bin_range_method: str = DEFAULT_BIN_RANGE_METHOD,
     ) -> BootstrapConfig:
         return self.registry.add_bootstrap_config(
-            method, npix, pct, n_iterations, base_seed, shuffle
+            method, npix, pct, n_iterations, base_seed, shuffle, bin_range_method
         )
+
+    def relocate_samples(self, old_prefix: Path, new_prefix: Path) -> list[SampleConfig]:
+        return self.registry.relocate_samples(old_prefix, new_prefix)
 
     def get_bootstrap_config(self, bootstrap_id: str) -> BootstrapConfig:
         return self.registry.get_bootstrap_config(bootstrap_id)

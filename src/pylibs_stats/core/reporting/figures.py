@@ -527,7 +527,7 @@ def _draw_joint_distribution(
     """Draw a joint-density panel for a ratio feature's numerator vs.
     denominator: the raw (unsmoothed, uninterpolated) `stats.display_counts`
     raster -- windowed to each side's own skew-adjusted boxplot-whisker fence
-    (see `compute_distribution_2d`/`distributions.skew_adjusted_bounds`) --
+    (see `compute_distribution_2d`/`bin_range.resolve_bin_range`) --
     with an external colorbar (same rotated-label format as panels (A)/(C),
     see `_add_colorbar`) and color-mapped bar-plot marginal 1D distributions
     on top/right, matching the reference report's panel (B) for ratio
@@ -727,7 +727,7 @@ def _draw_feature_diagnostics(
     `vmax` aren't given and `dist_stats` is present, they default to that
     same `dist_stats.bin_edges[0]`/`[-1]` -- the histogram's own skew-
     adjusted, exponential boxplot-whisker window (see
-    `compute_distribution_1d`/`skew_adjusted_bounds`, not the values' true
+    `compute_distribution_1d`/`bin_range.resolve_bin_range`, not the values' true
     min/max), so panel (A) automatically gets the same washout-guarding
     window as panel (C)'s histogram, with no caller changes needed. A caller
     with its own scale in mind (e.g. a regression's quantification limits)

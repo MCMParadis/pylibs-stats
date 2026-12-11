@@ -26,7 +26,15 @@ from scipy.optimize import curve_fit
 from pylibs_stats.core.exceptions import DistributionError
 from pylibs_stats.core.logging import get_logger
 from pylibs_stats.core.pipeline import metrics
-from pylibs_stats.core.pipeline.metrics import MetricContext1D, MetricContext2D
+from pylibs_stats.core.pipeline.bin_range import (
+    DEFAULT_BIN_RANGE_METHOD,
+    DEFAULT_N_BINS,
+    BinRangeSpec,
+    bin_range_hash,
+    get_bin_range_spec,
+    resolve_bin_range,
+)
+from pylibs_stats.core.pipeline.metrics import MetricContext1D, MetricContext2D, MetricValues
 
 logger = get_logger(__name__)
 
@@ -45,68 +53,31 @@ def joint_histogram(
     return np.histogram2d(x1[finite], x2[finite], bins=n_bins)
 
 
-def quantile_skewness(values: np.ndarray) -> float:
-    """Robust skewness measure in `[-1, 1]` -- `((P90-P50) - (P50-P10)) /
-    (P90-P10)`: 0 for a symmetric distribution, positive for right-skew,
-    negative for left-skew. Cheap (percentiles only, O(n log n)) and free of
-    the medcouple's O(n^2) cost and tricky tie-handling at the median, at
-    the cost of being a somewhat coarser measure (only P10/P50/P90, not
-    every pairwise comparison). `0.0` for a degenerate `P90 == P10`
-    (effectively constant data) or an empty `values`."""
-    if values.size == 0:
-        return 0.0
-    p10, p50, p90 = np.percentile(values, [10.0, 50.0, 90.0])
-    spread = p90 - p10
-    if spread == 0:
-        return 0.0
-    return float(((p90 - p50) - (p50 - p10)) / spread)
+def _resolve_bin_range_spec(bin_range_method: str | None, window: str | None) -> BinRangeSpec:
+    """Pick the bin-range method, honouring 1.1.0's `window=` for one minor
+    version.
+
+    `window="skew"`/`"full"` map to `skewness_adaptive`/`full`, which are the
+    same bounds under new names, so old calls keep their results. Passing
+    both is a contradiction rather than a precedence puzzle, and raises.
+    """
+    if window is not None:
+        if bin_range_method is not None:
+            raise DistributionError(
+                f"Pass bin_range_method or window, not both (got {bin_range_method!r} "
+                f"and {window!r})."
+            )
+        warnings.warn(
+            f"window={window!r} is deprecated and will be removed in 1.3.0; "
+            f"use bin_range_method={get_bin_range_spec(window).name!r}.",
+            DeprecationWarning,
+            stacklevel=3,
+        )
+        return get_bin_range_spec(window)
+    return get_bin_range_spec(bin_range_method or DEFAULT_BIN_RANGE_METHOD)
 
 
-def skew_adjusted_bounds(values: np.ndarray, whisker: float = 1.5) -> tuple[float, float]:
-    """Skew-adjusted boxplot whisker bounds (Hubert & Vandervieren 2008-
-    style exponential fence), using `quantile_skewness` (`sk`) in place of
-    the medcouple:
-
-    - `sk >= 0` (right-skewed): `lower = Q1 - whisker*e^(-4*sk)*IQR`,
-      `upper = Q3 + whisker*e^(3*sk)*IQR`
-    - `sk < 0` (left-skewed): `lower = Q1 - whisker*e^(-3*sk)*IQR`,
-      `upper = Q3 + whisker*e^(4*sk)*IQR`
-
-    so the fence on the distribution's longer/skewed side widens
-    exponentially with the skew magnitude while the other side narrows --
-    `sk == 0` collapses to the plain symmetric Tukey fence
-    (`whisker*IQR` on each side). The fence values are then narrowed to the
-    actual data min/max *within* them (matplotlib's own boxplot whisker
-    convention -- a whisker only ever reaches a real data point, never the
-    bare fence formula's own value), which also means a non-negative
-    feature's lower bound can never come out negative, since no real data
-    point can. A robust alternative to a mean +/- n_sig*std window, far less
-    sensitive to a skewed tail or a handful of extreme outliers (which can
-    otherwise blow that out). Used by both `compute_distribution_1d` (its
-    histogram window/color scale) and `compute_distribution_2d` (each side's
-    own marginal window for panel (B)'s joint-density plot).
-    `values.size == 0` (e.g. every scan came out non-finite --
-    a degenerate regression fit's near-zero slope can send every predicted
-    value to +/-inf) returns `(0.0, 0.0)` rather than raising, matching
-    `metrics.mean`/`std`'s own empty-input convention."""
-    if values.size == 0:
-        return 0.0, 0.0
-    q1, q3 = np.percentile(values, [25.0, 75.0])
-    iqr = q3 - q1
-    sk = quantile_skewness(values)
-    if sk >= 0:
-        lower_fence = q1 - whisker * math.exp(-4 * sk) * iqr
-        upper_fence = q3 + whisker * math.exp(3 * sk) * iqr
-    else:
-        lower_fence = q1 - whisker * math.exp(-3 * sk) * iqr
-        upper_fence = q3 + whisker * math.exp(4 * sk) * iqr
-    within = values[(values >= lower_fence) & (values <= upper_fence)]
-    if within.size == 0:
-        return float(values.min()), float(values.max())
-    return float(within.min()), float(within.max())
-
-
-def _none_to_nan(values: dict[str, float | None]) -> dict[str, float]:
+def _none_to_nan(values: dict[str, float | None]) -> MetricValues:
     """Every metric adapter may return `None` for a degenerate/undefined
     case (see `metrics.kl_divergence_normal`/`pearson_correlation`) -- the
     stored `metrics` dict always holds plain floats (`nan` for "undefined"),
@@ -114,7 +85,9 @@ def _none_to_nan(values: dict[str, float | None]) -> dict[str, float]:
     `Distribution1D`/`Distribution2D`'s own `@property` wrappers convert
     back to `None` for the handful of call sites that want Optional
     semantics."""
-    return {name: (math.nan if value is None else value) for name, value in values.items()}
+    return MetricValues(
+        {name: (math.nan if value is None else value) for name, value in values.items()}
+    )
 
 
 @dataclass
@@ -124,6 +97,13 @@ class Distribution1D:
     metrics: dict[str, float]  # keyed by pipeline.metrics.METRIC_NAMES_1D
     zero_count: int  # structural -- not a correlatable metric
     fitted_params: tuple[float, float, float] | None  # (amplitude, mu, sigma), or None
+    # How the histogram was binned. Defaulted so that every existing
+    # construction site stays valid, and None means "a result from before
+    # 1.2.0 recorded it" rather than "no binning happened".
+    bin_range_method: str | None = None
+    bin_range_version: int | None = None
+    bin_range_hash: str | None = None
+    n_bins: int | None = None
 
     @property
     def mean(self) -> float:
@@ -143,7 +123,17 @@ class Distribution1D:
 
     @property
     def gini(self) -> float:
-        return self.metrics["Gini index"]
+        """Inequality across the per-scan VALUES. Unchanged in meaning from
+        1.1.0's `.gini`, which is why it does not warn -- only the metric's
+        name changed. `.gini_counts` is the bin-counts version."""
+        return self.metrics["1D Gini index (values)"]
+
+    @property
+    def gini_counts(self) -> float:
+        """Inequality across the HISTOGRAM BINS -- what the companion paper
+        describes. New in 1.2.0; unlike `.gini` it moves with `n_bins` and
+        the bin range method."""
+        return self.metrics["1D Gini index (counts)"]
 
     @property
     def shannon_entropy(self) -> float:
@@ -197,8 +187,15 @@ class Distribution2D:
     display_counts: np.ndarray  # shape (display_bins, display_bins) -- skew-adjusted, for panel (B)
     display_bin_edges_num: np.ndarray  # shape (display_bins + 1,); natural units, may be negative
     display_bin_edges_den: np.ndarray  # ditto, for the denominator
-    numerator_bounds: tuple[float, float]  # skew_adjusted_bounds(numerator) -- see that function
+    numerator_bounds: tuple[float, float]  # resolve_bin_range(numerator) -- see bin_range.py
     denominator_bounds: tuple[float, float]  # ditto, for the denominator
+    # The display window's method; the joint histogram itself is binned over
+    # the full min..max range and is deliberately not affected, which is what
+    # keeps every METRIC_NAMES_2D metric range-independent.
+    bin_range_method: str | None = None
+    bin_range_version: int | None = None
+    bin_range_hash: str | None = None
+    n_bins: int | None = None
 
     @property
     def gini(self) -> float:
@@ -225,21 +222,24 @@ class Distribution2D:
 
 def compute_distribution_1d(
     values: np.ndarray,
-    n_bins: int = 150,
+    n_bins: int = DEFAULT_N_BINS,
     fit_gaussian: bool = True,
-    whisker: float = 1.5,
-    window: str = "skew",
+    bin_range_method: str | None = None,
+    window: str | None = None,
 ) -> Distribution1D:
     """Histogram + every `METRIC_NAMES_1D` metric for `values`, dropping any
     NaN/inf first (e.g. from an out-of-range peak in a composite
     expression).
 
-    `window` chooses what range the bins span:
+    `bin_range_method` names a method registered in `pipeline.bin_range`
+    (default `skewness_adaptive`); `window="skew"|"full"` is 1.1.0's
+    spelling of the same choice, deprecated and removed in 1.3.0. The two
+    that have always existed:
 
-    * `"skew"` (default) -- the robust fence described below, which keeps a
-      skewed tail or a few extreme outliers from flattening everything else
-      into one bin.
-    * `"full"` -- the finite data's own min to max, every value binned and
+    * `skewness_adaptive` (default) -- the robust fence described below,
+      which keeps a skewed tail or a few extreme outliers from flattening
+      everything else into one bin.
+    * `full` -- the finite data's own min to max, every value binned and
       none dropped. For a quantity whose range is meaningful rather than
       estimated (a probability on [0, 1], say), the rare extremes can be the
       interesting ones, and the fence is exactly what discards them.
@@ -247,10 +247,11 @@ def compute_distribution_1d(
     Only the histogram changes. Every metric computed from raw values is
     identical either way; see the list below for which are which.
 
-    Under `"skew"` the histogram is windowed to `skew_adjusted_bounds(finite,
-    whisker)` -- a skew-adjusted, exponential boxplot-whisker-style fence
-    (default 1.5x IQR, widened/narrowed per side based on `quantile_
-    skewness`), narrowed to the real data min/max within it -- a robust
+    Under `skewness_adaptive` the histogram is windowed to
+    `bin_range.resolve_bin_range(finite, spec)` -- a skew-adjusted,
+    exponential boxplot-whisker-style fence (1.5x IQR, widened/narrowed per
+    side based on `quantile_skewness`), narrowed to the real data min/max
+    within it -- a robust
     alternative to a mean+/-std window that isn't thrown off by a skewed
     tail or a handful of extreme outliers. Values outside the window are
     dropped, not clipped into the edge bins, same rationale as
@@ -285,14 +286,8 @@ def compute_distribution_1d(
     median = metrics.median(finite)
     std = metrics.std(finite)
 
-    if window == "skew":
-        vmin, vmax = skew_adjusted_bounds(finite, whisker)
-    elif window == "full":
-        # min to max of the finite values, so nothing is dropped. Empty input
-        # gives (0.0, 0.0), matching skew_adjusted_bounds' own empty case.
-        vmin, vmax = (float(finite.min()), float(finite.max())) if finite.size else (0.0, 0.0)
-    else:
-        raise DistributionError(f"window must be 'skew' or 'full', got {window!r}")
+    spec = _resolve_bin_range_spec(bin_range_method, window)
+    vmin, vmax = resolve_bin_range(finite, spec)
     windowed = finite[(finite >= vmin) & (finite <= vmax)]
     counts, bin_edges = np.histogram(windowed, bins=n_bins, range=(vmin, vmax))
     bin_centers = (bin_edges[:-1] + bin_edges[1:]) / 2
@@ -337,6 +332,10 @@ def compute_distribution_1d(
         metrics=computed,
         zero_count=zero_count,
         fitted_params=fitted_params,
+        bin_range_method=spec.name,
+        bin_range_version=spec.version,
+        bin_range_hash=bin_range_hash(spec),
+        n_bins=n_bins,
     )
 
 
@@ -345,17 +344,20 @@ def compute_distribution_2d(
     denominator: np.ndarray,
     numerator_expression: str,
     denominator_expression: str,
-    n_bins: int = 150,
-    display_bins: int = 150,
-    whisker: float = 1.5,
+    n_bins: int = DEFAULT_N_BINS,
+    display_bins: int = DEFAULT_N_BINS,
+    bin_range_method: str | None = None,
 ) -> Distribution2D:
     """Joint histogram + every `METRIC_NAMES_2D` metric for a ratio
     feature's numerator and denominator raw values (see
     `features.expression.split_ratio`). Panel (B)'s display window (see
-    `numerator_bounds`/`denominator_bounds` below) is `skew_adjusted_bounds`
-    applied independently to each side, same skew-adjusted exponential
-    boxplot-whisker fence as `compute_distribution_1d`'s own histogram
-    window -- not a fixed mean+/-n_sig*std window."""
+    `numerator_bounds`/`denominator_bounds` below) is `bin_range_method`
+    applied independently to each side, the same registered method as
+    `compute_distribution_1d`'s own histogram window -- not a fixed
+    mean+/-n_sig*std window. The joint histogram itself is deliberately NOT
+    affected: it spans the full min..max range whatever the method, left that
+    way on purpose when the registry landed in 1.2.0, so every
+    `METRIC_NAMES_2D` metric is range-independent."""
     counts, bin_edges_num, bin_edges_den = joint_histogram(numerator, denominator, n_bins)
     flat_counts = counts.flatten()
     nonzero_counts = flat_counts[flat_counts > 0]
@@ -380,8 +382,9 @@ def compute_distribution_2d(
     )
     computed = _none_to_nan({name: fn(context) for name, fn in metrics.METRICS_2D.items()})
 
-    num_bound_min, num_bound_max = skew_adjusted_bounds(finite_num, whisker)
-    den_bound_min, den_bound_max = skew_adjusted_bounds(finite_den, whisker)
+    spec = _resolve_bin_range_spec(bin_range_method, None)
+    num_bound_min, num_bound_max = resolve_bin_range(finite_num, spec)
+    den_bound_min, den_bound_max = resolve_bin_range(finite_den, spec)
 
     # Keep a scan only if BOTH sides are finite and within their own
     # skew-adjusted fence -- dropped, not clipped, so a handful of extreme
@@ -417,4 +420,8 @@ def compute_distribution_2d(
         display_bin_edges_den=display_bin_edges_den,
         numerator_bounds=(num_bound_min, num_bound_max),
         denominator_bounds=(den_bound_min, den_bound_max),
+        bin_range_method=spec.name,
+        bin_range_version=spec.version,
+        bin_range_hash=bin_range_hash(spec),
+        n_bins=n_bins,
     )

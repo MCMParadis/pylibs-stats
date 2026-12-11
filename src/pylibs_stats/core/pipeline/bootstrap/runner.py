@@ -22,6 +22,12 @@ from pylibs_stats.core.exceptions import BootstrapError, ResultsError
 from pylibs_stats.core.features.expression import split_ratio
 from pylibs_stats.core.io.store import RESULTS_DIRNAME, ResultsStore
 from pylibs_stats.core.logging import get_logger
+from pylibs_stats.core.pipeline import stamps
+from pylibs_stats.core.pipeline.bin_range import (
+    DEFAULT_N_BINS,
+    BinningIdentity,
+    get_bin_range_spec,
+)
 from pylibs_stats.core.pipeline.bootstrap import compute
 from pylibs_stats.core.pipeline.bootstrap.compute import RatioRawData
 from pylibs_stats.core.pipeline.bootstrap.csv_export import export_bootstrap_csv
@@ -183,24 +189,43 @@ def run_bootstrap(
     all_feature_hashes = cast(dict[str, str], features_array.attrs.get("feature_hashes", {}))
     feature_hashes = {fid: all_feature_hashes.get(fid) for fid in feature_ids}
 
+    binning = BinningIdentity(
+        n_bins=DEFAULT_N_BINS, bin_range=get_bin_range_spec(config.bin_range_method)
+    )
+    expected_stamp = stamps.current_stamp(binning, "all")
     existing_arrays = store.get_bootstrap_arrays(sample_id, bootstrap_id)
     if existing_arrays is not None:
-        stored_feature_hashes = cast(
-            dict[str, str], existing_arrays[0].attrs.get("feature_hashes", {})
-        )
+        attrs = existing_arrays[0].attrs
+        stored_feature_hashes = cast(dict[str, str], attrs.get("feature_hashes", {}))
+        reasons: list[str] = []
         if stored_feature_hashes != feature_hashes:
             changed = sorted(
                 fid
                 for fid in set(feature_hashes) | set(stored_feature_hashes)
                 if feature_hashes.get(fid) != stored_feature_hashes.get(fid)
             )
+            reasons.append(f"feature identity changed for {changed}")
+        # A bootstrap row holds one value per METRIC_NAMES entry, in that
+        # order, so a changed metric vocabulary is not just a definition
+        # change but a shape change: the stored array is narrower than the
+        # row the new code would write. Unlike a distribution, a run cannot
+        # be refreshed per metric -- its `completed` flag is one bit for the
+        # whole iteration -- so the whole run resets, which also recreates
+        # the array at the right width.
+        stored_metric_names = list(cast(list, attrs.get("metric_names", [])))
+        if stored_metric_names != METRIC_NAMES:
+            reasons.append(
+                f"metric vocabulary changed ({len(stored_metric_names)} -> "
+                f"{len(METRIC_NAMES)} metrics)"
+            )
+        reasons.extend(stamps.stamp_differences(stamps.read_stamp(attrs, "all"), expected_stamp))
+        if reasons:
             logger.info(
-                "Bootstrap %r for sample %r: feature identity changed since these iterations "
-                "were computed (%s) -- resetting the whole run, all %d iteration(s) pending "
-                "again.",
+                "Bootstrap %r for sample %r: %s -- resetting the whole run, all %d "
+                "iteration(s) pending again.",
                 bootstrap_id,
                 sample_id,
-                changed,
+                "; ".join(reasons),
                 config.n_iterations,
             )
             store.reset_bootstrap_run(sample_id, bootstrap_id)
@@ -222,6 +247,7 @@ def run_bootstrap(
         resolved_npix,
         config.shuffle,
         config.base_seed,
+        extra_attributes=stamps.stamp_attributes(binning, "all"),
     )
     arrays = CheckpointArrays(metrics_array, completed_array)
     # Shard the static full range, not pending_indices(arrays) -- see
@@ -261,6 +287,7 @@ def run_bootstrap(
             n_rows,
             n_cols,
             mask,
+            config.bin_range_method,
         ),
     )
     writer.flush()

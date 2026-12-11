@@ -14,6 +14,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from pylibs_stats.core.pipeline.bin_range import DEFAULT_BIN_RANGE_METHOD
 from pylibs_stats.core.pipeline.bootstrap.resampling import get_resampling_strategy
 from pylibs_stats.core.pipeline.distributions import (
     compute_distribution_1d,
@@ -37,6 +38,7 @@ class _WorkerState:
     n_rows: int | None
     n_cols: int | None
     mask: np.ndarray | None
+    bin_range_method: str
 
 
 _STATE: _WorkerState | None = None
@@ -53,6 +55,7 @@ def init_worker(
     n_rows: int | None,
     n_cols: int | None,
     mask: np.ndarray | None = None,
+    bin_range_method: str = DEFAULT_BIN_RANGE_METHOD,
 ) -> None:
     """`ProcessPoolExecutor` initializer (also called directly, once, for
     the `n_processes<=1` sequential path in `core.runs.executor.execute`):
@@ -71,6 +74,7 @@ def init_worker(
         n_rows=n_rows,
         n_cols=n_cols,
         mask=mask,
+        bin_range_method=bin_range_method,
     )
 
 
@@ -104,7 +108,9 @@ def compute_iteration(iteration_index: int) -> np.ndarray:
         column = state.feature_values[:, i]
         if permutation is not None:
             column = column[permutation]
-        distribution_1d = compute_distribution_1d(column[positions], fit_gaussian=False)
+        distribution_1d = compute_distribution_1d(
+            column[positions], fit_gaussian=False, bin_range_method=state.bin_range_method
+        )
 
         distribution_2d = None
         if feature_id in state.ratio_raw:

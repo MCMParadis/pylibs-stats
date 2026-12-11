@@ -34,6 +34,13 @@ import numpy as np
 from pylibs_stats.core.io.reader import LibsReader
 from pylibs_stats.core.io.store import ResultsStore
 from pylibs_stats.core.logging import get_logger
+from pylibs_stats.core.pipeline import stamps
+from pylibs_stats.core.pipeline.bin_range import (
+    DEFAULT_BIN_RANGE_METHOD,
+    DEFAULT_N_BINS,
+    BinningIdentity,
+    get_bin_range_spec,
+)
 from pylibs_stats.core.pipeline.distributions import Distribution1D, compute_distribution_1d
 from pylibs_stats.core.project.registry import Registry
 from pylibs_stats.core.runs.executor import WorkerPool, execute
@@ -45,41 +52,73 @@ logger = get_logger(__name__)
 class _WorkerState:
     feature_ids: list[str]
     values_matrix: np.ndarray  # (n_scans, n_features)
+    bin_range_method: str
 
 
 _STATE: _WorkerState | None = None
 
 
-def init_worker(feature_ids: list[str], values_matrix: np.ndarray) -> None:
+def init_worker(feature_ids: list[str], values_matrix: np.ndarray, bin_range_method: str) -> None:
     """`ProcessPoolExecutor` initializer (also called directly, once, for
     the sequential `n_processes<=1` path): stash this run's read-only
     inputs in process-global state once per worker process."""
     global _STATE
-    _STATE = _WorkerState(feature_ids=feature_ids, values_matrix=values_matrix)
+    _STATE = _WorkerState(
+        feature_ids=feature_ids,
+        values_matrix=values_matrix,
+        bin_range_method=bin_range_method,
+    )
 
 
 def compute_one(index: int) -> Distribution1D:
     state = _STATE
     assert state is not None, "init_worker must run before compute_one"
-    return compute_distribution_1d(state.values_matrix[:, index])
+    return compute_distribution_1d(
+        state.values_matrix[:, index], bin_range_method=state.bin_range_method
+    )
 
 
 def _stale_feature_indices(
-    store: ResultsStore, sample_id: str, feature_ids: list[str], out_of_range: set[str]
+    store: ResultsStore,
+    sample_id: str,
+    feature_ids: list[str],
+    out_of_range: set[str],
+    binning: BinningIdentity,
 ) -> list[int]:
     """Indices (into `feature_ids`) of every non-out-of-range feature whose
-    stored distribution_1d `feature_hash` attribute is missing or doesn't
-    match its current one on the features array."""
+    stored distribution_1d is missing, was computed from a different feature
+    definition, or was computed by a different metric/binning definition.
+
+    The second and third are separate questions on purpose: the feature hash
+    says "this feature means something else now", the stamp says "this metric
+    means something else now", and either one alone is enough to recompute.
+    """
     features_array = store.get_features_array(sample_id)
     assert features_array is not None
     current_hashes = cast(dict[str, str], features_array.attrs.get("feature_hashes", {}))
+    expected = stamps.current_stamp(binning, "1d")
     indices = []
     for i, fid in enumerate(feature_ids):
         if fid in out_of_range:
             continue
         arrays = store.get_distribution_1d_arrays(sample_id, fid)
-        stored_hash = arrays[0].attrs.get("feature_hash") if arrays is not None else None
-        if stored_hash != current_hashes.get(fid):
+        if arrays is None:
+            indices.append(i)
+            continue
+        attrs = arrays[0].attrs
+        if attrs.get("feature_hash") != current_hashes.get(fid):
+            indices.append(i)
+            continue
+        stored = stamps.read_stamp(attrs, "1d")
+        reasons = stamps.stamp_differences(stored, expected)
+        if reasons:
+            logger.info(
+                "Recomputing distribution_1d for %s/%s: %s%s",
+                sample_id,
+                fid,
+                "result predates metric stamps; " if stored.legacy else "",
+                "; ".join(reasons),
+            )
             indices.append(i)
     return indices
 
@@ -90,12 +129,25 @@ class Distribution1DStep:
     requires: str | None = "features"
     needs_reader = False
 
-    def __init__(self, n_processes: int = 1, pool: WorkerPool | None = None):
+    def __init__(
+        self,
+        n_processes: int = 1,
+        pool: WorkerPool | None = None,
+        bin_range_method: str | None = None,
+    ):
         self.n_processes = n_processes
+        # Held on the step, not only passed to the workers, because is_done()
+        # needs it to build the stamp it compares against.
+        self.bin_range_method = bin_range_method or DEFAULT_BIN_RANGE_METHOD
         # a pool shared with the other distribution step, when the pipeline
         # runner built one -- worker startup is then paid once per pipeline
         # call rather than once per step
         self.pool = pool
+
+    def _binning(self) -> BinningIdentity:
+        return BinningIdentity(
+            n_bins=DEFAULT_N_BINS, bin_range=get_bin_range_spec(self.bin_range_method)
+        )
 
     def is_done(self, store: ResultsStore, sample_id: str, registry: Registry) -> bool:
         features_array = store.get_features_array(sample_id)
@@ -103,7 +155,9 @@ class Distribution1DStep:
             return False
         feature_ids = cast(list[str], features_array.attrs["feature_ids"])
         out_of_range = set(store.get_out_of_range_feature_ids(sample_id))
-        return not _stale_feature_indices(store, sample_id, feature_ids, out_of_range)
+        return not _stale_feature_indices(
+            store, sample_id, feature_ids, out_of_range, self._binning()
+        )
 
     def run(
         self, reader: LibsReader | None, sample_id: str, store: ResultsStore, registry: Registry
@@ -121,7 +175,9 @@ class Distribution1DStep:
         feature_hashes = cast(dict[str, str], features_array.attrs.get("feature_hashes", {}))
         values_matrix = cast(np.ndarray, features_array[:])
         out_of_range = set(store.get_out_of_range_feature_ids(sample_id))
-        indices = _stale_feature_indices(store, sample_id, feature_ids, out_of_range)
+        indices = _stale_feature_indices(
+            store, sample_id, feature_ids, out_of_range, self._binning()
+        )
 
         def on_result(index: int, distribution: Distribution1D) -> None:
             feature_id = feature_ids[index]
@@ -133,6 +189,7 @@ class Distribution1DStep:
                 "fitted_mu": mu,
                 "fitted_sigma": sigma,
                 "feature_hash": feature_hashes.get(feature_id),
+                **stamps.stamp_attributes(self._binning(), "1d"),
             }
             store.create_distribution_1d(
                 sample_id, feature_id, distribution.counts, distribution.bin_edges, attributes
@@ -145,5 +202,5 @@ class Distribution1DStep:
             n_processes=self.n_processes,
             pool=self.pool,
             initializer=init_worker,
-            initargs=(feature_ids, values_matrix),
+            initargs=(feature_ids, values_matrix, self.bin_range_method),
         )

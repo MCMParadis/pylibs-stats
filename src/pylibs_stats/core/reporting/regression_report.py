@@ -116,7 +116,12 @@ def _regression_figure(
     )
 
     ax.set_xlabel(column_name, fontsize=AXIS_LABEL_FONTSIZE)
-    ax.set_ylabel(f"{regression.metric_name} intensity / a.u.", fontsize=AXIS_LABEL_FONTSIZE)
+    # Just the metric's own name: the axis holds a metric, which is an
+    # intensity only for Mean/Median/Mode/Std/Max/Min. Gini, the entropies,
+    # Pearson-CR, the KL divergences and the three counts are not, so the word
+    # was wrong on 11 of the 17 metrics the sweep can store. The unit stays on
+    # every one of them by the paper's convention.
+    ax.set_ylabel(f"{regression.metric_name} / a.u.", fontsize=AXIS_LABEL_FONTSIZE)
     ax.set_title(
         f"{feature_label} -- {regression.metric_name}", fontsize=16, fontweight="bold", pad=15
     )

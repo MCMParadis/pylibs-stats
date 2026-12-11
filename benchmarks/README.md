@@ -114,3 +114,15 @@ Written to the configured output directory:
   with the ideal line and scenario A's Amdahl bound.
 - `table.tex`: a booktabs table of median time, speedup and efficiency.
 - `shard_timeline.csv`, when scenario D runs.
+
+## medcouple timing
+
+`python benchmarks/medcouple_timing.py` is a standalone sanity check on
+`pipeline.bin_range.medcouple`, separate from the scenario grid above
+because it measures an algorithm rather than parallel speedup. It answers
+"is the fast medcouple still fast", not "is it correct" -- correctness is
+checked in `tests/unit/test_distributions.py` against a naive O(n^2)
+reference, which at n = 10^6 would need roughly 8 TB for the kernel alone.
+
+Current: n = 10^6 in about 2 s (median of 3, lognormal sample). The script
+exits non-zero past `--budget` seconds, default 10.

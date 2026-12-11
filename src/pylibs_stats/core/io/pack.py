@@ -26,6 +26,12 @@ from pylibs_stats.core.exceptions import PackError
 from pylibs_stats.core.features.peak_table import PEAK_TABLE_FILENAME
 from pylibs_stats.core.logging import get_logger
 from pylibs_stats.core.project.registry import REGISTRY_FILENAME
+from pylibs_stats.core.provenance import (
+    environment_hash as compute_environment_hash,
+)
+from pylibs_stats.core.provenance import (
+    environment_record,
+)
 
 logger = get_logger(__name__)
 
@@ -54,6 +60,10 @@ class PackManifest(BaseModel):
     # The default is load-bearing: manifests written before this field
     # existed are still model_validate'd by list_manifests/use_snapshot.
     peak_table: str | None = None
+    # New in 1.2.0. Absent from a 1.1.x manifest, which still validates.
+    environment: dict | None = None
+    environment_hash: str | None = None
+    result_environment_hashes: list[str] = []
 
     # Where this manifest was actually found, set by `list_manifests`.
     # Runtime-only (`exclude=True`), so it never reaches the JSON on disk and
@@ -163,13 +173,22 @@ def pack_results(
     # (peak tables in the wild are CRLF) and make the "byte-for-byte" round
     # trip a lie
     peak_table = peak_table_path.read_bytes().decode("utf-8") if peak_table_path.exists() else None
-    git_sha, git_dirty = _git_provenance(Path.cwd())
+    # The package's own source directory, NOT Path.cwd(): the old call
+    # recorded the git state of whatever repository the user launched from,
+    # which with a project outside the repo describes an unrelated repo, or
+    # none at all. The two legacy keys keep their names and meaning; the
+    # full record arrives alongside them under `environment`.
+    environment = environment_record()
+    git_sha = environment["git_sha"]
+    git_dirty = environment["git_dirty"]
 
     manifest = PackManifest(
         project_name=project_name,
         archive_path=out_path,
         packed_at_utc=datetime.now(UTC),
         git_sha=git_sha,
+        environment=environment,
+        environment_hash=compute_environment_hash(environment),
         git_dirty=git_dirty,
         hostname=socket.gethostname(),
         source_size_bytes=source_size_bytes,

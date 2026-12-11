@@ -98,7 +98,11 @@ def metrics_table_rows(
         ("Mean", f"{stats.mean:.2e}"),
         ("Median", f"{stats.median:.2e}"),
         ("Std. deviation", f"{stats.std:.2e}"),
-        ("Gini index", f"{stats.gini:.2e}"),
+        # Both Ginis, named for the population each is computed over. A page
+        # that said only "Gini index" is what let the paper and the code
+        # disagree about which one it meant.
+        ("1D Gini index (values)", f"{stats.gini:.2e}"),
+        ("1D Gini index (counts)", f"{stats.gini_counts:.2e}"),
         ("1D Shannon entropy", f"{stats.shannon_entropy:.2e}"),
         ("Zero pixels", str(stats.zero_count)),
     ]

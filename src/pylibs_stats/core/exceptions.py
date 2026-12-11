@@ -29,6 +29,15 @@ class ResultsError(PylibsError):
     """Raised when a sample has no pipeline results yet (run_pipeline first)."""
 
 
+class MetricRegistryError(PylibsError):
+    """Raised at import when the metric registry cannot account for itself:
+    a duplicate name, an alias shadowing a live metric, a spec with no
+    producer (or a producer with no spec, hence no version), or a 2D metric
+    claiming a dependency on the bin range that cannot reach it. Always a
+    programming error in this package, never user input -- which is why it
+    fires at import rather than at the first computation."""
+
+
 class DistributionError(PylibsError):
     """Raised for an invalid distribution option (e.g. an unknown histogram
     windowing strategy)."""

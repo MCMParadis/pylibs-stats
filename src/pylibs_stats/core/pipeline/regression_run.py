@@ -17,13 +17,20 @@ for that reason. The stale-prune loop below is also run independently by every
 shard, so one shard's `delete_regression_feature` can overlap another's
 creates under the same `<metric>` subtree.
 
-Cells are seeded independently (`np.random.default_rng([random_seed,
-cell_index])`, matching bootstrap's own `[base_seed, iteration_index]`
-pattern) rather than sharing one sequentially-advanced `np.random.Generator`
-across the whole sweep -- this makes every cell's result independent of
-iteration order and of `n_processes`/`n_workers`, at the cost of shifting
-today's stored p-values slightly on the next run (methodology unchanged,
-only which permutations get drawn).
+Cells are seeded independently, from the cell's own IDENTITY -- a digest of
+`(random_seed, column_name, metric_name, feature_id)` via `_cell_seed` --
+rather than sharing one sequentially-advanced `np.random.Generator` across
+the sweep. That makes a cell's p-value independent of iteration order and of
+`n_processes`/`n_workers`, and also of what else is being swept.
+
+The identity, not the position, is load-bearing. Until 1.2.0 the seed was
+`[random_seed, cell_index]`, a positional index into
+`(n_columns, n_metrics, n_features)`: registering one more feature, or
+adding one metric to the vocabulary, renumbered every cell and silently
+re-rolled every permutation test in the project on the next sweep. Release
+1.2.0 added a metric and moved 472 p-values in the reference dataset that
+way, which is how this was found. Seeding from identity means a cell's
+p-value changes only when that cell's own inputs change.
 """
 
 from collections import Counter
@@ -31,8 +38,11 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from pylibs_stats.core.hashing import content_hash
 from pylibs_stats.core.io.store import ResultsStore
 from pylibs_stats.core.logging import get_logger
+from pylibs_stats.core.pipeline import metrics as metrics_module
+from pylibs_stats.core.pipeline import stamps
 from pylibs_stats.core.pipeline.regression import FeatureRegression, compute_feature_regression
 from pylibs_stats.core.runs.executor import execute
 from pylibs_stats.core.runs.partition import plan_shard
@@ -96,10 +106,30 @@ class CellResult:
     regression: FeatureRegression | None
 
 
+def _cell_seed(random_seed: int, column_name: str, metric_name: str, feature_id: str) -> int:
+    """A cell's permutation seed, from its identity rather than its position.
+
+    Any 128-bit integer is valid entropy for `default_rng`, so the digest is
+    used directly. See this module's docstring for why position will not do.
+    """
+    return int(
+        content_hash(
+            {
+                "random_seed": random_seed,
+                "column_name": column_name,
+                "metric_name": metric_name,
+                "feature_id": feature_id,
+            }
+        ),
+        16,
+    )
+
+
 def compute_cell(cell_index: int) -> CellResult:
     """One (column, metric, feature) cell's fit, deterministic given
-    `_STATE.random_seed` and `cell_index` alone -- independent of every
-    other cell, and of execution order/parallelism degree."""
+    `_STATE.random_seed` and the cell's own identity alone -- independent of
+    every other cell, of execution order/parallelism degree, and of what else
+    the sweep covers."""
     state = _STATE
     assert state is not None, "init_worker must run before compute_cell"
     n_columns = len(state.column_names)
@@ -114,7 +144,7 @@ def compute_cell(cell_index: int) -> CellResult:
 
     x = state.x_matrix[:, column_index]
     y = state.metric_tensor[:, feature_index, metric_index]
-    rng = np.random.default_rng([state.random_seed, cell_index])
+    rng = np.random.default_rng(_cell_seed(state.random_seed, column_name, metric_name, feature_id))
     regression = compute_feature_regression(
         column_name,
         feature_id,
@@ -157,6 +187,7 @@ def run_regression_sweep(
     worker_index: int = 0,
     n_workers: int = 1,
     group_by_sample_name: bool = True,
+    metric_hashes: dict[str, str | None] | None = None,
 ) -> RegressionSweepResult:
     """Fits every (column, metric, feature) cell -- `len(column_names) *
     len(metrics_to_fit) * len(feature_ids)` of them -- storing each via
@@ -168,6 +199,13 @@ def run_regression_sweep(
     `n_processes` > 1 parallelizes this invocation's own share of cells
     across an in-process worker pool; `<= 0` uses every CPU available to
     this process (see `core.runs.executor.resolve_n_processes`).
+    `metric_hashes` is what the distributions this sweep read were actually
+    computed by, per metric -- `None` for a metric whose contributing
+    samples disagree, which happens in a partially re-run project. It is
+    stored on each cell so a later run can report which stored fits no
+    longer match the metrics in the store. A fit is never refreshed
+    automatically on that basis (the same precedent as `use_peak_table`).
+
     `worker_index`/`n_workers` statically partition the *full* cell range
     (never a dynamically-filtered subset) across separately-invoked
     processes, e.g. SLURM array-job tasks, with no runtime coordination
@@ -187,6 +225,16 @@ def run_regression_sweep(
         n_workers,
         len(shard_indices),
     )
+
+    metric_versions_all = metrics_module.metric_versions("all")
+    mixed_metrics = {name for name, digest in (metric_hashes or {}).items() if digest is None}
+    if mixed_metrics:
+        logger.warning(
+            "These metrics were computed differently across the samples in this sweep, so "
+            "the fits cannot record one definition: %s. Re-run the pipeline for every "
+            "sample to make them consistent.",
+            ", ".join(sorted(mixed_metrics)),
+        )
 
     skipped_fits: list[str] = []
     unexpected_skipped_fits: list[str] = []
@@ -253,6 +301,13 @@ def run_regression_sweep(
                 "sample_names": regression.sample_names,
                 "n_permutations": n_permutations,
                 "random_seed": random_seed,
+                # What this fit's inputs were computed by. Stored, never
+                # auto-invalidated: re-fitting on a metric change is the
+                # user's call, as it already is after use_peak_table.
+                "metric_hash": (metric_hashes or {}).get(result.metric_name),
+                "metric_version": metric_versions_all.get(result.metric_name),
+                "metric_hash_mixed": result.metric_name in mixed_metrics,
+                "stamp_version": stamps.STAMP_VERSION,
             },
         )
         columns_with_fits.add(result.column_name)

@@ -15,6 +15,8 @@ from typing import cast
 
 from pydantic import BaseModel
 
+from pylibs_stats.core.config import resolved_sample_path
+from pylibs_stats.core.exceptions import ReaderError
 from pylibs_stats.core.features.peak_table import load_project_peak_table
 from pylibs_stats.core.io.reader import LibsReader, get_reader
 from pylibs_stats.core.io.store import RESULTS_DIRNAME, ResultsStore
@@ -25,6 +27,8 @@ from pylibs_stats.core.pipeline.steps.distribution_2d import Distribution2DStep
 from pylibs_stats.core.pipeline.steps.features import FeatureStep
 from pylibs_stats.core.pipeline.steps.spectrum_stats import SpectrumStatsStep
 from pylibs_stats.core.project.project import Project
+from pylibs_stats.core.project.registry import Registry
+from pylibs_stats.core.provenance import environment_record, file_sha256
 from pylibs_stats.core.runs.executor import WorkerPool, execute, resolve_n_processes
 from pylibs_stats.core.runs.partition import plan_shard
 
@@ -40,12 +44,37 @@ class PipelineResult(BaseModel):
     steps_skipped: list[str]
 
 
+def _log_version_drift(registry: Registry) -> None:
+    """One INFO line when this project's results were written by another
+    version of the package.
+
+    Information, never a refusal: whether a stored result is still valid is
+    decided by the feature and metric hashes, not by a version string. A
+    version change with no definition change should reprocess nothing.
+    """
+    current = environment_record().get("pylibs_stats_version")
+    seen = {
+        record.get("pylibs_stats_version")
+        for record in registry.provenance.values()
+        if record.get("pylibs_stats_version")
+    }
+    others = sorted(version for version in seen if version != current)
+    if others:
+        logger.info(
+            "This project holds results written by pylibs-stats %s; running %s. Staleness is "
+            "decided by the stored feature and metric hashes, not by the version.",
+            ", ".join(others),
+            current,
+        )
+
+
 def run_pipeline(
     project_root: Path,
     sample_id: str,
     capdata: int | None = None,
     batchsize: int | None = None,
     n_processes: int = 1,
+    bin_range_method: str | None = None,
 ) -> PipelineResult:
     """Run every pipeline Step (feature computation, spectrum statistics,
     1D distribution metrics, 2D distribution metrics for ratio features) for
@@ -69,6 +98,7 @@ def run_pipeline(
     `run_pipeline_batch` -- the two don't compose (see its docstring)."""
     logger.info("Running pipeline for sample %r", sample_id)
     project = Project.load(project_root)
+    _log_version_drift(project.registry)
     sample = project.get_sample(sample_id)
 
     store = ResultsStore(project_root / RESULTS_DIRNAME)
@@ -81,8 +111,8 @@ def run_pipeline(
     steps: list[Step] = [
         FeatureStep(table),
         SpectrumStatsStep(),
-        Distribution1DStep(n_processes, pool=pool),
-        Distribution2DStep(n_processes, pool=pool),
+        Distribution1DStep(n_processes, pool=pool, bin_range_method=bin_range_method),
+        Distribution2DStep(n_processes, pool=pool, bin_range_method=bin_range_method),
     ]
 
     # is_done() is re-checked immediately before each step, not all upfront --
@@ -100,7 +130,30 @@ def run_pipeline(
                 logger.info("%s already computed for sample %r -- skipping", step.name, sample_id)
                 continue
             if step.needs_reader and reader is None:
-                reader = get_reader(sample.path, capdata=capdata, batchsize=batchsize)
+                raw_path = resolved_sample_path(sample.path)
+                if not raw_path.exists():
+                    raise ReaderError(
+                        f"Raw file for sample {sample_id!r} is not at {sample.path}. If this "
+                        "project was moved or copied from another machine, repoint its samples "
+                        "with `pylibs-stats project relocate-samples <old-prefix> <new-prefix>` "
+                        "(api.relocate_samples / RELOCATESAMPLES)."
+                    )
+                if sample.raw_sha256 is not None:
+                    # Checked here, where the file is about to be read, and
+                    # only then: hashing tens of megabytes on a run whose
+                    # steps are all already done would be pure cost. The
+                    # store holds results derived from the OLD bytes under
+                    # this sample_id, and nothing could tell them apart
+                    # afterwards, so this refuses rather than warns.
+                    digest = file_sha256(raw_path)
+                    if digest != sample.raw_sha256:
+                        raise ReaderError(
+                            f"The raw file for sample {sample_id!r} has changed since it was "
+                            f"processed ({sample.path}): stored sha256 "
+                            f"{sample.raw_sha256[:12]}..., now {digest[:12]}.... Reprocessing "
+                            "raw data in place is not supported; register it in a new project."
+                        )
+                reader = get_reader(raw_path, capdata=capdata, batchsize=batchsize)
             logger.debug("Running step %r for sample %r", step.name, sample_id)
             step.run(reader, sample_id, store, project.registry)
             ran.append(step.name)
@@ -140,6 +193,7 @@ class _BatchState:
     project_root: Path
     capdata: int | None
     batchsize: int | None
+    bin_range_method: str | None = None
 
 
 _STATE: _BatchState | None = None
@@ -150,6 +204,7 @@ def init_worker(
     project_root: Path,
     capdata: int | None,
     batchsize: int | None,
+    bin_range_method: str | None = None,
 ) -> None:
     """`ProcessPoolExecutor` initializer (also called directly, once, for
     the sequential `n_processes<=1` path): stash this batch's read-only
@@ -163,6 +218,7 @@ def init_worker(
         project_root=project_root,
         capdata=capdata,
         batchsize=batchsize,
+        bin_range_method=bin_range_method,
     )
 
 
@@ -181,6 +237,7 @@ def compute_sample(index: int) -> PipelineResult:
         capdata=state.capdata,
         batchsize=state.batchsize,
         n_processes=1,
+        bin_range_method=state.bin_range_method,
     )
 
 
@@ -198,6 +255,7 @@ def run_pipeline_batch(
     capdata: int | None = None,
     batchsize: int | None = None,
     n_processes: int = 1,
+    bin_range_method: str | None = None,
     worker_index: int = 0,
     n_workers: int = 1,
 ) -> PipelineBatchResult:
@@ -269,7 +327,7 @@ def run_pipeline_batch(
         on_result=lambda _index, result: results.append(result),
         n_processes=n_processes,
         initializer=init_worker,
-        initargs=(resolved_sample_ids, project_root, capdata, batchsize),
+        initargs=(resolved_sample_ids, project_root, capdata, batchsize, bin_range_method),
     )
 
     failed_sample_ids = [resolved_sample_ids[i] for i in exec_result.failed_indices]

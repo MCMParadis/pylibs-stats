@@ -30,7 +30,7 @@ unnormalized)/`numerator_bound_min`/`numerator_bound_max`/
 `denominator_bound_min`/`denominator_bound_max`) plus its matching
 `..._bin_edges_num`/`..._bin_edges_den` arrays and a `..._display_counts`
 array (a second joint histogram windowed to each side's own skew-adjusted
-boxplot-whisker fence, see `pipeline.distributions.skew_adjusted_bounds`,
+boxplot-whisker fence, see `pipeline.bin_range.resolve_bin_range`,
 for report rendering -- not used for the stored metrics) plus its matching
 `..._display_bin_edges_num`/
 `..._display_bin_edges_den` arrays. See `pipeline.metrics`/`pipeline.
@@ -114,7 +114,11 @@ from urllib.parse import quote, unquote
 import numpy as np
 import zarr
 
+from pylibs_stats.core.logging import get_logger
+from pylibs_stats.core.pipeline.metrics import METRIC_ALIASES, resolve_metric_name
 from pylibs_stats.core.runs.checkpoint import get_or_create_checkpoint_arrays
+
+logger = get_logger(__name__)
 
 RESULTS_DIRNAME = "results.zarr"
 CORRELATIONS_GROUP = "correlations"
@@ -573,6 +577,34 @@ class ResultsStore:
             return []
         return [unquote(key) for key in correlations_group.keys()]
 
+    @staticmethod
+    def _legacy_segments(metric_name: str) -> list[str]:
+        """Older names a metric's stored group could still be sitting under.
+
+        A metric name is a zarr path segment, so renaming one hides every
+        regression already stored under the old spelling -- a 1.1.0 project
+        would simply show empty columns for it. Reads fall back to these;
+        writes never use them, so a group is only ever created under the
+        current name.
+        """
+        return [legacy for legacy, current in METRIC_ALIASES.items() if current == metric_name]
+
+    def _metric_group_in(self, column_group: zarr.Group, metric_name: str) -> zarr.Group | None:
+        """`column_group`'s subgroup for `metric_name`, trying older names."""
+        for candidate in [metric_name, *self._legacy_segments(metric_name)]:
+            group = column_group.get(quote(candidate, safe=""))
+            if isinstance(group, zarr.Group):
+                if candidate != metric_name:
+                    logger.info(
+                        "Reading regressions for %r from the pre-1.2.0 group name %r. They "
+                        "were fitted on that metric's older definition; re-run "
+                        "COMPUTEREGRESSIONS to refit them under the current one.",
+                        metric_name,
+                        candidate,
+                    )
+                return group
+        return None
+
     def _regression_metric_group(self, column_name: str, metric_name: str) -> zarr.Group | None:
         regressions_group = self._group.get(REGRESSIONS_GROUP)
         if not isinstance(regressions_group, zarr.Group):
@@ -580,8 +612,7 @@ class ResultsStore:
         column_group = regressions_group.get(quote(column_name, safe=""))
         if not isinstance(column_group, zarr.Group):
             return None
-        metric_group = column_group.get(quote(metric_name, safe=""))
-        return metric_group if isinstance(metric_group, zarr.Group) else None
+        return self._metric_group_in(column_group, metric_name)
 
     def get_regression_arrays(
         self, column_name: str, metric_name: str, feature_id: str
@@ -674,7 +705,11 @@ class ResultsStore:
         column_group = regressions_group.get(quote(column_name, safe=""))
         if not isinstance(column_group, zarr.Group):
             return []
-        return sorted(unquote(key) for key in column_group.keys())
+        # Map a pre-1.2.0 segment to the name the rest of the package uses,
+        # so correlations and the reports see one vocabulary rather than two.
+        return sorted(
+            {resolve_metric_name(unquote(key), warn=False) for key in column_group.keys()}
+        )
 
     def list_regression_columns(self) -> list[str]:
         """Every external CSV column with any computed regression, in their
@@ -696,8 +731,7 @@ class ResultsStore:
         column_group = applied_group.get(quote(column_name, safe=""))
         if not isinstance(column_group, zarr.Group):
             return None
-        metric_group = column_group.get(quote(metric_name, safe=""))
-        return metric_group if isinstance(metric_group, zarr.Group) else None
+        return self._metric_group_in(column_group, metric_name)
 
     def get_applied_regression_arrays(
         self, sample_id: str, column_name: str, metric_name: str, feature_id: str
@@ -776,7 +810,9 @@ class ResultsStore:
         column_group = applied_group.get(quote(column_name, safe=""))
         if not isinstance(column_group, zarr.Group):
             return []
-        return sorted(unquote(key) for key in column_group.keys())
+        return sorted(
+            {resolve_metric_name(unquote(key), warn=False) for key in column_group.keys()}
+        )
 
     def list_applied_regression_columns(self, sample_id: str) -> list[str]:
         """Every external CSV column with an applied regression for
@@ -820,6 +856,7 @@ class ResultsStore:
         resolved_npix: int,
         shuffle: bool,
         base_seed: int,
+        extra_attributes: dict | None = None,
     ) -> tuple[zarr.Array, zarr.Array]:
         """Idempotent get-or-create-or-extend, delegating to
         `core.runs.checkpoint.get_or_create_checkpoint_arrays` against this
@@ -850,6 +887,7 @@ class ResultsStore:
                 "resolved_npix": resolved_npix,
                 "shuffle": shuffle,
                 "base_seed": base_seed,
+                **(extra_attributes or {}),
             },
         )
         return arrays.results, arrays.completed

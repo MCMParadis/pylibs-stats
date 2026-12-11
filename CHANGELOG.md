@@ -4,6 +4,143 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0]
+
+### Changed
+
+- **The 1D Gini index is split in two, because one name covered two
+  different quantities.** `"Gini index"` was computed over a feature's raw
+  per-scan values, while it was documented elsewhere as the inequality
+  across the histogram's bin counts. Both are meaningful and
+  neither is "the" Gini index of a feature, so each now says which
+  population it is computed over.
+
+  | 1.1.0 | 1.2.0 | computed over |
+  |---|---|---|
+  | `Gini index` | `1D Gini index (values)` | every finite per-scan value |
+  | — | `1D Gini index (counts)` | the 1D histogram's bin counts |
+  | `2D Gini index` | `2D Gini index` | the joint histogram's non-zero bins |
+
+  **Migration.** The old name keeps resolving until 1.3.0, wherever a name
+  is used: `distribution.metrics["Gini index"]`, a `--metric` argument, a
+  stored attribute read back from a 1.1.0 project, and a regression stored
+  under the old name as a results-store path segment -- so a 1.1.0
+  project's existing fits still appear in correlations and reports rather
+  than leaving an empty column. Such a fit predates the current definition,
+  so `compute_correlations` names it in its summary warning; re-run
+  `compute_regressions` to refit it. The bin-counts Gini has no 1.1.0
+  counterpart and stays empty until you do. Using it warns when your
+  own code or arguments supplied the name, and logs at INFO when it merely
+  came off disk, which is not something you can edit. `Distribution1D.gini`
+  is unchanged in meaning and does not warn; `.gini_counts` is new. Change
+  `"Gini index"` to `"1D Gini index (values)"` to keep 1.1.0's numbers, or
+  to `"1D Gini index (counts)"` for the inequality across the histogram's
+  bin counts.
+
+- **`gini_index` now rejects negative input, not just a negative result.**
+  `[-1, 2]` returned 1.5 and `[-0.5, 0.2, 3, 4]` returned 0.61, neither a
+  Gini coefficient of anything, and both went into stored results for the
+  log-ratio features. Such a value is now NaN, logged at INFO. On the
+  bundled dataset this turns the values-Gini of the four log-ratio features
+  entirely NaN, so those cells become unfittable by construction rather than
+  producing a meaningless fit.
+
+- **A regression cell's permutation p-value no longer depends on what else
+  was swept.** Each cell seeded its permutation test from a positional index
+  into (columns x metrics x features), so adding a metric -- or simply
+  registering another feature in an existing project -- silently re-rolled
+  every stored p-value on the next sweep. The seed is now a digest of the
+  cell's own identity. **p-values from 1.1.0 will not reproduce exactly**;
+  the methodology is unchanged, only which permutations are drawn, and they
+  will not move again for an unrelated reason.
+
+- **Every stored result now records what computed it, and is reprocessed
+  when that changes.** Each metric carries a version and a hash; the hash
+  covers the binning only where the metric depends on it, so `Mean` is
+  untouched by a change of bins while `1D Shannon entropy` is not.
+  Distributions, bootstrap runs and regressions store that stamp.
+
+  **Migration.** On the first 1.2.0 run, every 1D feature of an existing
+  project recomputes once -- the values-Gini went to version 2 and the
+  bin-counts Gini has no stored value at all. 2D distributions are
+  untouched. A bootstrap run resets rather than recomputing per metric: its
+  `completed` flag is one bit for a whole iteration, so a partial refresh
+  would mix definitions within one sampling distribution. Such a run still
+  READS before you re-run it.
+
+- **Sample paths are stored absolute, and a project is movable.** A
+  relative path only meant something next to the directory it was typed in.
+  `registry.json` no longer stores the project's own root, so a project
+  directory can be copied as a whole; the loader uses the directory it
+  actually opened. Use `pylibs-stats project relocate-samples` to repoint
+  raw files after a move, which a failing run now names.
+
+- **The default project location is decided in one place.** Resolution
+  order: an explicit `--root`/`project_root`, then
+  `PYLIBS_STATS_PROJECTS_DIR/<name>`, then `<repo>/projects/<name>` when
+  running from a git checkout, then `./projects/<name>`. **Behaviour
+  change:** run from a git checkout with no `--root`, a project now resolves
+  under the repository rather than the current working directory.
+
+- **`pack`/`pack-snapshot` manifests record the package's git state, not the
+  caller's.** `git_sha`/`git_dirty` described whatever repository the
+  command was launched from, which for a project outside the repo was an
+  unrelated repository or none. The keys keep their names and now describe
+  the installed package; the full environment record sits beside them.
+
+### Added
+
+- **A registry of bin range methods** (`pipeline/bin_range.py`), each with a
+  version, its constants and a hash: `skewness_adaptive` (the default, and
+  bit-identical to 1.1.0's `window="skew"`), `medcouple`, `tukey`,
+  `mean_8std`, `median_8std` and `full`. Choose one with
+  `--bin-range-method` on `run-pipeline`, `run-pipeline-batch` and
+  `add-bootstrap-config`; `pylibs-stats bin-range-methods` lists them. For a
+  bootstrap config the method is part of the run's identity, so two methods
+  get two bootstrap ids. One results store holds one method per feature at a
+  time -- to compare methods side by side, use separate projects or
+  `api.compute_distribution`.
+- **`medcouple`**, the Hubert & Vandervieren skewness estimator, computed
+  without building its O(n^2) kernel: 10^6 values in about two seconds.
+- **`api.compute_distribution(values, ...)`** returns the whole metric
+  vocabulary for a plain array, with no project involved -- for simulation
+  studies and notebooks.
+- **`api.project_hashes` / `pylibs-stats project hash [--json]`**: the
+  identity of a project's inputs, definitions and stored results, including
+  one derived hash per (sample, feature, metric) cell, independent of where
+  the project lives. Intended as a pipeline runner's cache key; see the
+  README for a Snakemake sketch.
+- **Provenance.** `registry.json` gains `schema_version: 2` and a
+  deduplicated record of every environment that wrote to it (package
+  version, git sha/branch/dirty of the package source, Python and dependency
+  versions, platform). Samples gain `raw_sha256`/`raw_size`, and a raw file
+  changed in place is refused rather than mixed with results derived from
+  its earlier bytes.
+- The bootstrap CSV export carries each metric's version in its header.
+- A warning when a project is loaded from an NFS/SMB mount, where `flock`
+  may not be honoured across hosts.
+
+### Deprecated
+
+- `window="skew"|"full"` on `compute_distribution_1d`, in favour of
+  `bin_range_method="skewness_adaptive"|"full"`. Same bounds, removed in
+  1.3.0.
+- The metric name `"Gini index"`, as above. Removed in 1.3.0.
+
+### Removed
+
+- `whisker` from `compute_distribution_1d`/`compute_distribution_2d`. It had
+  no caller anywhere in the project, and it was a constant that moved the
+  histogram's bounds without moving any hash -- exactly the silent drift
+  this release exists to close. It now lives in `skewness_adaptive`'s
+  recorded constants.
+
+### Unchanged
+
+- Every other stored number. A fixture of 30458 values from the bundled
+  dataset is reproduced exactly, and the only differences the test allows
+  are the three above, each declared with a reason.
+
 ## [1.1.0]
 
 ### Changed

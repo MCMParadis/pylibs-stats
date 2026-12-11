@@ -7,6 +7,7 @@ from pylibs_stats.core import api
 from pylibs_stats.core.api import DEFAULT_SCHEME
 from pylibs_stats.core.exceptions import ProjectError, PylibsError
 from pylibs_stats.core.logging import LOG_FILENAME
+from pylibs_stats.core.pipeline.bin_range import DEFAULT_BIN_RANGE_METHOD
 from pylibs_stats.interfaces.dsl.runner import run_script
 
 # How many unexplained skipped fits to name on the console before summarising
@@ -245,6 +246,72 @@ def project_add_element_features(
         )
 
 
+@project_app.command("relocate-samples")
+def project_relocate_samples(
+    project_name: str,
+    old_prefix: Path,
+    new_prefix: Path,
+    root: Path | None = typer.Option(
+        None,
+        "--root",
+        help="Directory the project lives in. Defaults to ./projects/<project_name>.",
+    ),
+) -> None:
+    """Repoint this project's sample paths from one directory prefix to
+    another, for a project moved to another machine or onto mounted storage.
+    Results are untouched; only the route back to the raw files changes."""
+    try:
+        moved = api.relocate_samples(
+            project_name=project_name,
+            old_prefix=old_prefix,
+            new_prefix=new_prefix,
+            project_root=root,
+        )
+    except PylibsError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    typer.echo(f"Repointed {len(moved)} sample(s) from {old_prefix} to {new_prefix}")
+    for sample in moved[:10]:
+        typer.echo(f"  {sample.sample_id}: {sample.path}")
+    if len(moved) > 10:
+        typer.echo(f"  ... and {len(moved) - 10} more")
+
+
+@project_app.command("hash")
+def project_hash(
+    project_name: str,
+    as_json: bool = typer.Option(False, "--json", help="Emit the whole structure as JSON."),
+    root: Path | None = typer.Option(
+        None,
+        "--root",
+        help="Directory the project lives in. Defaults to ./projects/<project_name>.",
+    ),
+) -> None:
+    """Print this project's identity hashes: the environment, the registry,
+    the peak table, every feature and metric, and one derived hash per
+    stored (sample, feature, metric) cell. Deterministic and independent of
+    where the project is, so a pipeline runner can key work on it."""
+    try:
+        hashes = api.project_hashes(project_name=project_name, project_root=root)
+    except PylibsError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    if as_json:
+        typer.echo(hashes.model_dump_json(indent=2))
+        return
+    typer.echo(f"project_hash      {hashes.project_hash}")
+    typer.echo(f"environment_hash  {hashes.environment_hash}")
+    typer.echo(f"registry_hash     {hashes.registry_hash}")
+    typer.echo(f"peak_table_hash   {hashes.peak_table_hash or '-'}")
+    typer.echo(f"features          {len(hashes.feature_hashes)}")
+    typer.echo(f"metrics           {len(hashes.metric_hashes)}")
+    unresolved = sum(1 for value in hashes.result_hashes.values() if value is None)
+    typer.echo(
+        f"result cells      {len(hashes.result_hashes)}"
+        + (f" ({unresolved} without a raw checksum)" if unresolved else "")
+    )
+
+
 @project_app.command("list-samples")
 def project_list_samples(
     project_name: str,
@@ -340,6 +407,11 @@ def project_run_pipeline(
         help="Worker processes for this sample's distribution-metrics steps (<=0 for every "
         "CPU available). Feature computation itself stays sequential.",
     ),
+    bin_range_method: str = typer.Option(
+        DEFAULT_BIN_RANGE_METHOD,
+        "--bin-range-method",
+        help="How the histogram's bin range is chosen (see `pylibs-stats bin-range-methods`).",
+    ),
 ) -> None:
     """Run every pipeline step (feature computation, spectrum statistics) for
     a sample and write results to <root>/results.zarr. Each step is skipped
@@ -352,6 +424,7 @@ def project_run_pipeline(
             capdata=capdata,
             batchsize=batchsize,
             n_processes=n_processes,
+            bin_range_method=bin_range_method,
         )
     except PylibsError as exc:
         typer.echo(f"Error: {exc}", err=True)
@@ -401,6 +474,11 @@ def project_run_pipeline_batch(
         help="Total number of shards the sample list is split across (e.g. "
         "$SLURM_ARRAY_TASK_COUNT).",
     ),
+    bin_range_method: str = typer.Option(
+        DEFAULT_BIN_RANGE_METHOD,
+        "--bin-range-method",
+        help="How the histogram's bin range is chosen (see `pylibs-stats bin-range-methods`).",
+    ),
 ) -> None:
     """Run run-pipeline for many samples at once (default: every registered
     sample), optionally in parallel -- the across-sample counterpart to
@@ -415,6 +493,7 @@ def project_run_pipeline_batch(
             n_processes=n_processes,
             worker_index=worker_index,
             n_workers=n_workers,
+            bin_range_method=bin_range_method,
         )
     except PylibsError as exc:
         typer.echo(f"Error: {exc}", err=True)
@@ -1042,6 +1121,11 @@ def project_add_bootstrap_config(
     shuffle: bool = typer.Option(
         False, "--shuffle", help="Permute values across positions before resampling."
     ),
+    bin_range_method: str = typer.Option(
+        DEFAULT_BIN_RANGE_METHOD,
+        "--bin-range-method",
+        help="How the histogram's bin range is chosen (see `pylibs-stats bin-range-methods`).",
+    ),
     root: Path | None = typer.Option(
         None,
         "--root",
@@ -1058,6 +1142,7 @@ def project_add_bootstrap_config(
             pct=pct,
             n_iterations=n_iterations,
             base_seed=base_seed,
+            bin_range_method=bin_range_method,
             shuffle=shuffle,
             project_root=root,
         )
@@ -1460,6 +1545,17 @@ def runs_index(root: Path) -> None:
             f"sha={sha}  {manifest.archive_size_bytes} bytes  "
             f"{manifest.n_files_packed} files  {archive_path}{missing}"
         )
+
+
+@app.command("bin-range-methods")
+def bin_range_methods() -> None:
+    """List the registered histogram bin-range methods, with the constants
+    and hash that define each one."""
+    for info in api.list_bin_range_methods():
+        params = ", ".join(f"{k}={v}" for k, v in info.params.items()) or "-"
+        default = "  (default)" if info.is_default else ""
+        typer.echo(f"{info.name}  v{info.version}  {info.hash}{default}")
+        typer.echo(f"    {params}")
 
 
 @app.command("convert-ele-to-libs")

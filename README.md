@@ -8,6 +8,7 @@
 # pylibs-stats
 
 [![CI](https://github.com/MCMParadis/pylibs-stats/actions/workflows/ci.yml/badge.svg)](https://github.com/MCMParadis/pylibs-stats/actions/workflows/ci.yml)
+[![DOI](https://img.shields.io/badge/SoftwareX-10.1016%2Fj.softx.2026.103208-orange)](https://doi.org/10.1016/j.softx.2026.103208)
 
 Statistical processing of LIBS (Laser-Induced Breakdown Spectroscopy) imaging data. It offers
 a command line interface, a small DSL, and a Python API, all built on one shared façade
@@ -66,6 +67,30 @@ itself.
 The vendor **`.ELE`** format is also read directly, through the optional `ele` extra described
 below. The command `pylibs-stats convert-ele-to-libs` turns such a file into a `.libs` one that needs
 no private code thereafter. Nothing in the documented workflow requires that extra.
+
+## Where a project lives
+
+With no explicit path, `pylibs-stats` resolves a project in this order:
+
+1. an explicit `--root` / `project_root=`;
+2. `PYLIBS_STATS_PROJECTS_DIR/<name>`, for a shared or mounted projects
+   directory -- and for a pipeline runner (Snakemake, SLURM) whose jobs start
+   in whatever working directory they happen to get;
+3. `<repo>/projects/<name>` when running from a git checkout, so the same
+   command means the same project from anywhere in the repo;
+4. `./projects/<name>` otherwise.
+
+Sample paths are stored absolute. A project copied to another machine keeps
+its results but not the route back to its raw files, so repoint them with
+`pylibs-stats project relocate-samples <project> <old-prefix> <new-prefix>`;
+a run that cannot find a raw file says so and names that command.
+
+**Concurrent writers must share a host.** The registry is serialised with
+`flock`, which on NFS or SMB mounts may be advisory only within one machine,
+or unsupported -- two hosts writing one project can then lose each other's
+updates. Loading a project from a network mount logs a warning saying so.
+Use one host, or pack a snapshot per machine.
+
 
 ## Install
 
@@ -213,3 +238,18 @@ ruff check . && ruff format --check . && mypy src && pytest -q   # CI-equivalent
 ## License
 
 BSD 3-Clause. See [`LICENSE`](LICENSE).
+
+## Citing
+
+pylibs-stats is published in *SoftwareX*. You can find the paper
+[here](https://www.sciencedirect.com/science/article/pii/S2352711026006989).
+If you find pylibs-stats useful, please consider citing it in your work.
+
+> Michaud Paradis, M.-C., Chénier, C., Abbas, H. O., Doucet, F. R., Özcan, L. Ç.,
+> & Dollé, M. (2026). pylibs-stats: statistical processing of LIBS imaging data.
+> *SoftwareX*, 36, 103208. https://doi.org/10.1016/j.softx.2026.103208
+
+Each archived release also has its own DOI on Zenodo, and the concept DOI
+[10.5281/zenodo.22313353](https://doi.org/10.5281/zenodo.22313353) always
+resolves to the latest one. `CITATION.cff` carries both, so GitHub's "Cite this
+repository" button and most reference managers pick them up directly.

@@ -8,11 +8,9 @@ detect "this feature means something different now" and reprocess it in
 place, even though its feature_id and expression look unchanged.
 """
 
-import hashlib
-import json
-
 from pylibs_stats.core.features.expression import referenced_peak_ids
 from pylibs_stats.core.features.peak_table import PeakTable
+from pylibs_stats.core.hashing import content_hash
 
 
 def feature_identity_hash(expression: str, peak_table: PeakTable) -> str:
@@ -37,5 +35,4 @@ def feature_identity_hash(expression: str, peak_table: PeakTable) -> str:
             for token in referenced_peak_ids(expression)
         },
     }
-    canonical = json.dumps(payload, sort_keys=True)
-    return hashlib.blake2b(canonical.encode(), digest_size=16).hexdigest()
+    return content_hash(payload)

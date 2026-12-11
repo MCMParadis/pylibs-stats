@@ -4,11 +4,14 @@ bare function call in DSL scripts (e.g. `CREATEPROJECT("demo", root=".")`).
 
 from pathlib import Path
 
+import numpy as np
+
 from pylibs_stats.core import api
 from pylibs_stats.core.api import (
     DEFAULT_SCHEME,
     AppliedRegression,
     AppliedRegressionsResult,
+    BinRangeMethodInfo,
     BootstrapConfig,
     BootstrapProgress,
     BootstrapResults,
@@ -32,6 +35,11 @@ from pylibs_stats.core.api import (
     SnapshotUseResult,
     VerifyResult,
 )
+from pylibs_stats.core.pipeline.bin_range import (
+    DEFAULT_BIN_RANGE_METHOD,
+    DEFAULT_N_BINS,
+)
+from pylibs_stats.core.pipeline.metrics import MetricValues
 
 
 def CREATEPROJECT(
@@ -166,6 +174,23 @@ def ADDELEMENTFEATURES(
     )
 
 
+def RELOCATESAMPLES(
+    project_name: str,
+    old_prefix: str | Path,
+    new_prefix: str | Path,
+    project_root: str | Path | None = None,
+) -> list[SampleConfig]:
+    """Repoint this project's sample paths from `old_prefix` to `new_prefix`
+    -- for a project carried to another machine, where the results travelled
+    with it but the raw files did not."""
+    return api.relocate_samples(
+        project_name=project_name,
+        old_prefix=Path(old_prefix),
+        new_prefix=Path(new_prefix),
+        project_root=Path(project_root) if project_root is not None else None,
+    )
+
+
 def LISTSAMPLES(project_name: str, project_root: str | Path | None = None) -> list[SampleConfig]:
     """List every sample registered with `project_name`, ordered by sample_id."""
     return api.list_samples(
@@ -270,6 +295,7 @@ def RUNPIPELINE(
     capdata: int | None = None,
     batchsize: int | None = None,
     n_processes: int = 1,
+    bin_range_method: str | None = None,
 ) -> PipelineResult:
     """Run every pipeline step (feature computation, spectrum statistics) for
     `sample_id`, streaming through its reader in batches, and write results
@@ -286,6 +312,7 @@ def RUNPIPELINE(
         capdata=capdata,
         batchsize=batchsize,
         n_processes=n_processes,
+        bin_range_method=bin_range_method,
     )
 
 
@@ -298,6 +325,7 @@ def RUNPIPELINEBATCH(
     n_processes: int = 1,
     worker_index: int = 0,
     n_workers: int = 1,
+    bin_range_method: str | None = None,
 ) -> PipelineBatchResult:
     """Run RUNPIPELINE for every sample in `sample_ids` (default: every
     registered sample) -- the across-sample counterpart to RUNPIPELINE, for
@@ -316,6 +344,7 @@ def RUNPIPELINEBATCH(
         n_processes=n_processes,
         worker_index=worker_index,
         n_workers=n_workers,
+        bin_range_method=bin_range_method,
     )
 
 
@@ -622,6 +651,31 @@ def GENERATEFEATUREREPORT(
     )
 
 
+def LISTBINRANGEMETHODS() -> list[BinRangeMethodInfo]:
+    """Every registered histogram bin-range method, with the constants and
+    hash that define it. Takes no project: the registry is a property of the
+    code, not of any one project's results."""
+    return api.list_bin_range_methods()
+
+
+def COMPUTEDISTRIBUTION(
+    values: np.ndarray,
+    n_bins: int = DEFAULT_N_BINS,
+    bin_range_method: str = DEFAULT_BIN_RANGE_METHOD,
+    numerator: np.ndarray | None = None,
+    denominator: np.ndarray | None = None,
+) -> MetricValues:
+    """Every metric of a plain array, with no project involved -- the 2D ones
+    NaN unless both `numerator` and `denominator` are given."""
+    return api.compute_distribution(
+        values,
+        n_bins=n_bins,
+        bin_range_method=bin_range_method,
+        numerator=numerator,
+        denominator=denominator,
+    )
+
+
 def ADDBOOTSTRAPCONFIG(
     project_name: str,
     method: str,
@@ -631,8 +685,10 @@ def ADDBOOTSTRAPCONFIG(
     base_seed: int = 0,
     shuffle: bool = False,
     project_root: str | Path | None = None,
+    bin_range_method: str = DEFAULT_BIN_RANGE_METHOD,
 ) -> BootstrapConfig:
-    """Get the bootstrap config for (method, npix-or-pct, base_seed, shuffle)
+    """Get the bootstrap config for (method, npix-or-pct, base_seed, shuffle,
+    bin_range_method)
     on `project_name`, registering it if it isn't yet. The config's id (e.g.
     'bootstrap001') is auto-assigned; re-registering the same identity with a
     larger `n_iterations` extends it in place. Exactly one of `npix`/`pct`
@@ -646,6 +702,7 @@ def ADDBOOTSTRAPCONFIG(
         base_seed=base_seed,
         shuffle=shuffle,
         project_root=Path(project_root) if project_root is not None else None,
+        bin_range_method=bin_range_method,
     )
 
 
@@ -853,6 +910,7 @@ VERBS = {
     "ADDSAMPLESFROMDIR": ADDSAMPLESFROMDIR,
     "ADDFEATURE": ADDFEATURE,
     "ADDELEMENTFEATURES": ADDELEMENTFEATURES,
+    "RELOCATESAMPLES": RELOCATESAMPLES,
     "LISTSAMPLES": LISTSAMPLES,
     "LISTFEATURES": LISTFEATURES,
     "IMPORTLIBSFILE": IMPORTLIBSFILE,
@@ -878,6 +936,8 @@ VERBS = {
     "GENERATEAPPLIEDREGRESSIONREPORT": GENERATEAPPLIEDREGRESSIONREPORT,
     "GENERATEFEATUREREPORT": GENERATEFEATUREREPORT,
     "ADDBOOTSTRAPCONFIG": ADDBOOTSTRAPCONFIG,
+    "LISTBINRANGEMETHODS": LISTBINRANGEMETHODS,
+    "COMPUTEDISTRIBUTION": COMPUTEDISTRIBUTION,
     "EXTENDBOOTSTRAPCONFIG": EXTENDBOOTSTRAPCONFIG,
     "LISTBOOTSTRAPCONFIGS": LISTBOOTSTRAPCONFIGS,
     "RUNBOOTSTRAP": RUNBOOTSTRAP,

@@ -6,7 +6,12 @@ from pydantic import BaseModel, Field, field_serializer
 
 class ProjectConfig(BaseModel):
     name: str
-    root: Path
+    # Runtime only, excluded from the JSON: a project must stay movable as a
+    # whole, and a stored root is wrong the moment the directory is copied to
+    # another machine or opened from a different working directory. The
+    # loader fills it in from the directory it actually opened. Pre-1.2.0
+    # registries carry a "root" key, which Pydantic ignores on the way in.
+    root: Path = Field(exclude=True)
     created_at_utc: datetime = Field(default_factory=lambda: datetime.now(UTC))
     created_at_dst: datetime = Field(
         default_factory=lambda: datetime.now().astimezone(),
@@ -27,6 +32,19 @@ class ProjectConfig(BaseModel):
         return value.isoformat()
 
 
+def resolved_sample_path(path: Path | str) -> Path:
+    """A sample path as an absolute, comparable path.
+
+    `expanduser` first, and that is the load-bearing part: a pre-1.2.0
+    registry can hold a literal "~/..." string, and `Path.resolve()` alone
+    turns that into "<cwd>/~/..." rather than the home directory. Comparing
+    one of those against a freshly normalised path never matches, so
+    re-registering the same file would silently add a duplicate sample and
+    opening it would fail with the file sitting right there.
+    """
+    return Path(path).expanduser().resolve()
+
+
 class SampleConfig(BaseModel):
     sample_id: str
     path: Path
@@ -36,6 +54,11 @@ class SampleConfig(BaseModel):
     # e.g. {"layer": "2"} -- empty for a sample registered without a scheme
     name_parts: dict[str, str] = {}
     results_path: Path | None = None
+    # sha256 of the raw file's bytes, computed once at first processing.
+    # A checksum, not one of the blake2b identity hashes: it answers "are
+    # these the same bytes", which is what detects a file replaced in place.
+    raw_sha256: str | None = None
+    raw_size: int | None = None
     processed_at_utc: datetime | None = None
     processed_at_dst: datetime | None = None
 
@@ -59,3 +82,9 @@ class BootstrapConfig(BaseModel):
     n_iterations: int
     base_seed: int
     shuffle: bool = False
+    # Part of the run's IDENTITY (see Registry.add_bootstrap_config), so two
+    # methods get two bootstrap ids rather than overwriting each other. The
+    # default must stay "skewness_adaptive": it is what every pre-1.2.0
+    # registry implicitly used, so an old config deserialises to the same
+    # identity it had and keeps its existing run.
+    bin_range_method: str = "skewness_adaptive"

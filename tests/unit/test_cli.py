@@ -7,19 +7,30 @@ CLI wrapper (wrong argument forwarding, wrong exit code, wrong output text).
 
 import json
 import logging
+import math
 import shutil
 import sys
 import types
+from pathlib import Path
+from urllib.parse import quote
 
 import numpy as np
 import pytest
+import zarr
 from typer.testing import CliRunner
 
 from pylibs_stats.core import api
+from pylibs_stats.core.exceptions import DistributionError, ReaderError
 from pylibs_stats.core.io.writers.libs_writer import write_libs_file
 from pylibs_stats.core.logging import LOG_FILENAME
-from pylibs_stats.core.pipeline.metrics import METRIC_NAMES_2D
+from pylibs_stats.core.pipeline.metrics import METRIC_NAMES, METRIC_NAMES_2D
 from pylibs_stats.core.pipeline.regression import _mae_permutation_p_value, fit_least_squares
+from pylibs_stats.core.project import location
+from pylibs_stats.core.project.location import (
+    PROJECTS_DIR_ENV_VAR,
+    repo_projects_dir,
+    resolve_project_root,
+)
 from pylibs_stats.interfaces.cli.app import app
 
 runner = CliRunner()
@@ -200,10 +211,14 @@ def test_project_create_command(tmp_path, monkeypatch):
     data = json.loads((root / "registry.json").read_text())
     assert data["config"]["description"] == "new"
 
-    # no --root defaults to ./projects/<name>
+    # With no --root the location rules decide (core.project.location). The
+    # environment variable is checked here rather than the cwd-relative
+    # fallback, because this repo IS a git checkout, so the bare default
+    # resolves to <repo>/projects and would write outside tmp_path.
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PYLIBS_STATS_PROJECTS_DIR", str(tmp_path / "elsewhere"))
     runner.invoke(app, ["project", "create", "other"])
-    assert (tmp_path / "projects" / "other" / "registry.json").exists()
+    assert (tmp_path / "elsewhere" / "other" / "registry.json").exists()
 
 
 def test_project_lifecycle_happy_path(tmp_path):
@@ -2767,3 +2782,556 @@ def test_p_value_at_the_floor_is_shown_as_an_upper_bound():
     assert api.format_p_value(0.0432, 10000) == "p = 4.32e-02"
     # an unknown permutation count cannot locate the floor, so it prints plain
     assert api.format_p_value(1.0 / 10001, 0) == "p = 1.00e-04"
+
+
+def test_regression_p_value_does_not_depend_on_what_else_is_swept(tmp_path):
+    """A cell's permutation p-value is a property of that cell, not of the
+    sweep it happened to be part of.
+
+    Until 1.2.0 each cell seeded its permutation test from a positional index
+    into (n_columns, n_metrics, n_features), so fitting one metric and
+    fitting all of them gave the SAME cell two different p-values, and adding
+    a feature to a project silently re-rolled every stored p-value on the
+    next sweep. The seed is now a digest of the cell's own identity.
+    """
+    root = tmp_path / "proj"
+    csv_path = _make_processed_project(tmp_path, root)
+
+    def p_value_of_mean_cell(args: list[str]) -> float:
+        result = runner.invoke(
+            app,
+            ["project", "compute-regressions", "demo", str(csv_path), "--root", str(root), *args],
+        )
+        assert result.exit_code == 0, result.output
+        regressions = api.get_regression_results(
+            "demo", column_name="concentration", metric_name="Mean", project_root=root
+        )
+        assert regressions, "the Mean cell should have been fitted"
+        return regressions[0].p_value
+
+    one_metric = p_value_of_mean_cell(["--metric", "Mean"])
+    every_metric = p_value_of_mean_cell(["--all-metrics"])
+    assert one_metric == every_metric
+
+
+def test_pre_1_2_0_results_recompute_once_and_still_read(tmp_path):
+    """A project processed by 1.1.0 carries no metric stamps and no
+    bin-counts Gini. It must still load, and the next pipeline run must
+    recompute its 1D distributions exactly because of that -- not crash on
+    the renamed metric, and not silently report stale values as current.
+    """
+    root = tmp_path / "proj"
+    _make_processed_project(tmp_path, root)
+    counts_name = "feature001_counts"
+    group = zarr.open_group(str(root / "results.zarr"), mode="a")
+    stored = group[f"sample001/distribution_1d/{counts_name}"]
+
+    # make it look like 1.1.0 wrote it: no stamp, old metric name, no
+    # bin-counts Gini (which did not exist)
+    for key in (
+        "stamp_version",
+        "metric_hashes",
+        "metric_versions",
+        "bin_range_method",
+        "bin_range_version",
+        "bin_range_hash",
+        "n_bins",
+    ):
+        del stored.attrs[key]
+    stored.attrs["Gini index"] = stored.attrs.pop("1D Gini index (values)")
+    del stored.attrs["1D Gini index (counts)"]
+
+    # it reads: the renamed metric resolves, the new one is NaN not KeyError
+    legacy = api.get_distribution_1d("demo", "sample001", "feature001", project_root=root)
+    assert not math.isnan(legacy.gini)
+    assert math.isnan(legacy.gini_counts)
+
+    result = runner.invoke(
+        app, ["project", "run-pipeline", "demo", "sample001", "--root", str(root)]
+    )
+    assert result.exit_code == 0, result.output
+
+    refreshed = api.get_distribution_1d("demo", "sample001", "feature001", project_root=root)
+    assert refreshed.gini == pytest.approx(legacy.gini)  # the values Gini is unchanged
+    assert not math.isnan(refreshed.gini_counts)  # and the new one is now computed
+    stamped = zarr.open_group(str(root / "results.zarr"), mode="r")[
+        f"sample001/distribution_1d/{counts_name}"
+    ]
+    assert stamped.attrs["bin_range_method"] == "skewness_adaptive"
+
+
+def test_bootstrap_run_from_pre_1_2_0_resets_and_widens(tmp_path):
+    """A 1.1.0 bootstrap run holds 17 metrics per row; 1.2.0 writes 18.
+
+    A bootstrap row is atomically all-metrics-done-or-not -- `completed` is
+    one bit for the whole iteration -- so unlike a distribution it cannot be
+    refreshed per metric. The run resets, which is also what gets the array
+    back to the right width. It must still READ before that happens: the
+    values are real, they were just computed under the old vocabulary.
+    """
+    root = tmp_path / "proj"
+    _setup_bootstrap_project(tmp_path, root)
+    config = api.add_bootstrap_config("demo", "random", npix=4, n_iterations=4, project_root=root)
+    api.run_bootstrap("demo", "sample001", config.bootstrap_id, project_root=root)
+
+    # re-running an untouched run must not reset it
+    again = api.run_bootstrap("demo", "sample001", config.bootstrap_id, project_root=root)
+    assert again.n_newly_computed == 0
+
+    group = zarr.open_group(str(root / "results.zarr"), mode="a")[
+        f"sample001/bootstrap/{config.bootstrap_id}"
+    ]
+    narrow = group["metrics"][:][:, :, :-1]
+    attributes = dict(group["metrics"].attrs)
+    legacy_names = [n for n in METRIC_NAMES if n != "1D Gini index (counts)"]
+    legacy_names[legacy_names.index("1D Gini index (values)")] = "Gini index"
+    for key in (
+        "stamp_version",
+        "metric_hashes",
+        "metric_versions",
+        "bin_range_method",
+        "bin_range_version",
+        "bin_range_hash",
+        "n_bins",
+    ):
+        attributes.pop(key, None)
+    attributes["metric_names"] = legacy_names
+    del group["metrics"]
+    legacy = group.create_array(
+        "metrics",
+        shape=narrow.shape,
+        dtype="float64",
+        chunks=(1, *narrow.shape[1:]),
+        attributes=attributes,
+    )
+    legacy[:] = narrow
+
+    stored = api.get_bootstrap_results("demo", "sample001", config.bootstrap_id, project_root=root)
+    assert stored.values.shape[2] == 17  # reads under its own vocabulary
+    assert "Gini index" in stored.metric_names
+
+    refreshed = api.run_bootstrap("demo", "sample001", config.bootstrap_id, project_root=root)
+    assert refreshed.n_newly_computed == 4  # the whole run was reset
+    after = api.get_bootstrap_results("demo", "sample001", config.bootstrap_id, project_root=root)
+    assert after.values.shape[2] == len(METRIC_NAMES)
+    assert "1D Gini index (counts)" in after.metric_names
+
+
+def test_correlations_warn_when_a_stored_fit_predates_a_metric_change(tmp_path, caplog):
+    """A correlation cell holds a number that LOOKS current. If the metric it
+    was fitted on has since been redefined, saying nothing is the one
+    unacceptable option -- but refitting silently would be worse, so this
+    warns and leaves the value alone (the `use_peak_table` precedent)."""
+    root = tmp_path / "proj"
+    csv_path = _make_processed_project(tmp_path, root)
+    api.compute_regressions("demo", csv_path=csv_path, project_root=root, metric=None)
+
+    with caplog.at_level(logging.WARNING, logger="pylibs_stats"):
+        api.compute_correlations("demo", csv_path=csv_path, project_root=root)
+    assert not [r for r in caplog.records if "definition" in r.getMessage()]
+
+    cell = zarr.open_group(str(root / "results.zarr"), mode="a")[
+        f"regressions/{quote('concentration', safe='')}/Mean/feature001/group_mean_x"
+    ]
+    cell.attrs["metric_hash"] = "0" * 32
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="pylibs_stats"):
+        api.compute_correlations("demo", csv_path=csv_path, project_root=root)
+    stale = [r.getMessage() for r in caplog.records if "definition" in r.getMessage()]
+    assert len(stale) == 1
+    assert "concentration/Mean/feature001" in stale[0]
+
+
+def test_bin_range_method_reaches_storage_and_reprocesses(tmp_path):
+    """Picking a method has to travel api -> runner -> step -> worker, be
+    recorded on the result, and make the old result stale. A flag that is
+    accepted and quietly ignored is the failure worth testing for."""
+    root = tmp_path / "proj"
+    _make_processed_project(tmp_path, root)
+
+    first = api.get_distribution_1d("demo", "sample001", "feature001", project_root=root)
+    assert first.bin_range_method == "skewness_adaptive"
+    assert first.n_bins == 150
+
+    result = runner.invoke(
+        app,
+        [
+            "project",
+            "run-pipeline",
+            "demo",
+            "sample001",
+            "--root",
+            str(root),
+            "--bin-range-method",
+            "tukey",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert "ran: distribution_1d" in result.output  # stale, so recomputed
+
+    second = api.get_distribution_1d("demo", "sample001", "feature001", project_root=root)
+    assert second.bin_range_method == "tukey"
+    assert second.mean == first.mean  # a raw-value metric cannot move
+
+    bad = runner.invoke(
+        app,
+        [
+            "project",
+            "run-pipeline",
+            "demo",
+            "sample001",
+            "--root",
+            str(root),
+            "--bin-range-method",
+            "no-such-method",
+        ],
+    )
+    assert bad.exit_code == 1
+    assert "skewness_adaptive" in bad.output  # names what IS registered
+
+
+def test_bootstrap_identity_includes_the_bin_range_method(tmp_path):
+    """Two methods are two different sampling distributions, so they get two
+    ids rather than one overwriting the other's stored run."""
+    root = tmp_path / "proj"
+    _setup_bootstrap_project(tmp_path, root)
+
+    default = api.add_bootstrap_config("demo", "random", npix=4, n_iterations=2, project_root=root)
+    same = api.add_bootstrap_config("demo", "random", npix=4, n_iterations=2, project_root=root)
+    other = api.add_bootstrap_config(
+        "demo", "random", npix=4, n_iterations=2, project_root=root, bin_range_method="tukey"
+    )
+
+    assert same.bootstrap_id == default.bootstrap_id  # same identity, reused
+    assert other.bootstrap_id != default.bootstrap_id
+    assert default.bin_range_method == "skewness_adaptive"  # the pre-1.2.0 default
+
+
+def test_compute_distribution_needs_no_project(tmp_path):
+    """The simulation study's entry point: metrics of a plain array."""
+    rng = np.random.default_rng(0)
+    values = rng.lognormal(0.0, 1.0, 500)
+
+    metrics = api.compute_distribution(values)
+    assert len(metrics) == len(METRIC_NAMES)
+    assert math.isnan(metrics["2D Gini index"])  # not a ratio
+
+    both = api.compute_distribution(values, numerator=rng.random(500), denominator=rng.random(500))
+    assert not math.isnan(both["2D Gini index"])
+
+    tukey = api.compute_distribution(values, bin_range_method="tukey")
+    assert tukey["Mean"] == metrics["Mean"]  # raw-value metric: method-independent
+    assert tukey["1D Shannon entropy"] != metrics["1D Shannon entropy"]  # binned: not
+
+    with pytest.raises(DistributionError, match="both numerator and denominator"):
+        api.compute_distribution(values, numerator=rng.random(500))
+
+
+def test_bin_range_methods_command_lists_them_with_hashes(tmp_path):
+    result = runner.invoke(app, ["bin-range-methods"])
+    assert result.exit_code == 0, result.output
+    for name in ("skewness_adaptive", "medcouple", "tukey", "mean_8std", "median_8std", "full"):
+        assert name in result.output
+    assert "(default)" in result.output
+    for info in api.list_bin_range_methods():
+        assert info.hash in result.output
+
+
+def test_project_root_resolution_order(tmp_path, monkeypatch):
+    """The four rules of core.project.location, in order.
+
+    The cwd-relative fallback is the one that used to be the ONLY rule, and
+    it is why the same command run from two directories addressed two
+    different projects.
+    """
+    monkeypatch.chdir(tmp_path)
+    explicit = tmp_path / "explicit"
+    monkeypatch.setenv(PROJECTS_DIR_ENV_VAR, str(tmp_path / "from_env"))
+
+    # 1. an explicit argument always wins
+    assert resolve_project_root("demo", explicit) == explicit
+
+    # 2. then the environment variable
+    assert resolve_project_root("demo") == tmp_path / "from_env" / "demo"
+
+    # 3. then the git checkout this package is running from
+    monkeypatch.delenv(PROJECTS_DIR_ENV_VAR)
+    repo_dir = repo_projects_dir()
+    assert repo_dir is not None, "the test suite runs from an editable checkout"
+    assert resolve_project_root("demo") == repo_dir / "demo"
+
+    # 4. and finally the working directory, for an installed wheel
+    monkeypatch.setattr(location, "repo_projects_dir", lambda: None)
+    assert resolve_project_root("demo") == Path("projects") / "demo"
+
+
+def test_project_root_from_the_environment_end_to_end(tmp_path, monkeypatch):
+    """A project addressed only through the environment variable, from a
+    working directory that has nothing to do with it -- the Snakemake case."""
+    monkeypatch.setenv(PROJECTS_DIR_ENV_VAR, str(tmp_path / "store"))
+    monkeypatch.chdir(tmp_path / "elsewhere" if (tmp_path / "elsewhere").mkdir() else tmp_path)
+
+    result = runner.invoke(app, ["project", "create", "viaenv"])
+    assert result.exit_code == 0, result.output
+    assert (tmp_path / "store" / "viaenv" / "registry.json").exists()
+
+    listed = runner.invoke(app, ["project", "list-features", "viaenv"])
+    assert listed.exit_code == 0, listed.output
+
+
+def test_sample_paths_are_absolute_and_dedup_across_spellings(tmp_path, monkeypatch):
+    """A relative path only means something next to the directory it was
+    typed in, so the same file registered twice under two spellings used to
+    become two samples -- and a project opened from elsewhere could not find
+    its own raw data."""
+    root = tmp_path / "proj"
+    runner.invoke(app, ["project", "create", "demo", "--root", str(root)])
+    _use_peak_table(tmp_path, root, "A,A300,300.0,,,,1\n")
+    raw = tmp_path / "S1.libs"
+    write_libs_file(
+        raw,
+        np.full((4, 4), 10.0),
+        np.array([200.0, 300.0, 400.0, 500.0]),
+        {"HeightPixels": 1, "WidthPixels": 4},
+    )
+
+    monkeypatch.chdir(tmp_path)
+    first = runner.invoke(app, ["project", "add-sample", "demo", "S1.libs", "--root", str(root)])
+    assert first.exit_code == 0, first.output
+    second = runner.invoke(app, ["project", "add-sample", "demo", str(raw), "--root", str(root)])
+    assert second.exit_code == 0, second.output
+
+    samples = api.list_samples("demo", project_root=root)
+    assert len(samples) == 1  # one file, one sample, whichever way it was spelled
+    assert samples[0].path.is_absolute()
+
+
+def test_relocate_samples_recovers_a_moved_project(tmp_path):
+    """The multi-machine case: results travel with the project, raw files do
+    not. The failure must name the path and the way out, and relocating must
+    actually make the next run work."""
+    root = tmp_path / "proj"
+    _make_processed_project(tmp_path, root)
+    source_dir = api.list_samples("demo", project_root=root)[0].path.parent
+
+    shutil.copy(source_dir / "S1.libs", source_dir / "S9.libs")
+    runner.invoke(
+        app, ["project", "add-sample", "demo", str(source_dir / "S9.libs"), "--root", str(root)]
+    )
+    moved_dir = tmp_path / "moved"
+    moved_dir.mkdir()
+    for libs in source_dir.glob("*.libs"):
+        shutil.move(str(libs), moved_dir / libs.name)
+
+    failed = runner.invoke(
+        app, ["project", "run-pipeline", "demo", "sample004", "--root", str(root)]
+    )
+    assert failed.exit_code == 1
+    assert "S9.libs" in failed.output
+    assert "relocate-samples" in failed.output  # names the way out
+
+    relocated = runner.invoke(
+        app,
+        [
+            "project",
+            "relocate-samples",
+            "demo",
+            str(source_dir),
+            str(moved_dir),
+            "--root",
+            str(root),
+        ],
+    )
+    assert relocated.exit_code == 0, relocated.output
+    assert "Repointed 4 sample(s)" in relocated.output
+
+    recovered = runner.invoke(
+        app, ["project", "run-pipeline", "demo", "sample004", "--root", str(root)]
+    )
+    assert recovered.exit_code == 0, recovered.output
+
+
+def test_registry_no_longer_stores_the_project_root(tmp_path):
+    """A project directory has to stay movable as a whole, so it may not
+    record where it currently is."""
+    root = tmp_path / "proj"
+    runner.invoke(app, ["project", "create", "demo", "--root", str(root)])
+    stored = json.loads((root / "registry.json").read_text())
+    assert "root" not in stored["config"]
+
+    # a pre-1.2.0 registry carries one, and its value is ignored in favour of
+    # the directory actually opened
+    stored["config"]["root"] = "/somewhere/that/no/longer/exists"
+    (root / "registry.json").write_text(json.dumps(stored))
+    moved = tmp_path / "moved_project"
+    shutil.move(str(root), str(moved))
+    config = api.list_features("demo", project_root=moved)
+    assert config == []  # loads at all, which is the point
+
+
+def test_project_hash_identifies_inputs_not_location(tmp_path, monkeypatch):
+    """What a pipeline runner keys work on: stable across runs and working
+    directories, moving only when an actual input moves."""
+    root = tmp_path / "proj"
+    _make_processed_project(tmp_path, root)
+
+    first = api.project_hashes("demo", project_root=root)
+    assert first.result_hashes  # one entry per stored (sample, feature, metric)
+    assert all(value is not None for value in first.result_hashes.values())
+
+    assert api.project_hashes("demo", project_root=root).project_hash == first.project_hash
+    monkeypatch.chdir(tmp_path)
+    assert api.project_hashes("demo", project_root=root).project_hash == first.project_hash
+
+    # a run that recomputes nothing must not move anything
+    api.run_pipeline("demo", "sample001", project_root=root)
+    assert api.project_hashes("demo", project_root=root).project_hash == first.project_hash
+
+    # a corrected peak wavelength redefines the feature, so its cells move
+    _use_peak_table(tmp_path, root, "A,A300,301.0,,,,1\n")
+    edited = api.project_hashes("demo", project_root=root)
+    assert edited.feature_hashes != first.feature_hashes
+    assert edited.project_hash != first.project_hash
+
+
+def test_bootstrap_result_hash_tracks_identity_not_iteration_count(tmp_path):
+    """Growing a run in place is not a different run -- the registry's own
+    identity rule excludes n_iterations, and this must agree with it."""
+    root = tmp_path / "proj"
+    _setup_bootstrap_project(tmp_path, root)
+    config = api.add_bootstrap_config("demo", "random", npix=4, n_iterations=2, project_root=root)
+    api.run_bootstrap("demo", "sample001", config.bootstrap_id, project_root=root)
+
+    def cells_of(bootstrap_id: str) -> dict[str, str | None]:
+        everything = api.project_hashes("demo", project_root=root).result_hashes
+        return {k: v for k, v in everything.items() if f"/{bootstrap_id}/" in k}
+
+    before = cells_of(config.bootstrap_id)
+    assert before
+    api.run_bootstrap("demo", "sample001", config.bootstrap_id, project_root=root, n_iterations=4)
+    assert cells_of(config.bootstrap_id) == before
+
+    other = api.add_bootstrap_config(
+        "demo", "random", npix=4, n_iterations=2, project_root=root, bin_range_method="tukey"
+    )
+    api.run_bootstrap("demo", "sample001", other.bootstrap_id, project_root=root)
+    key = "sample001/{}/feature001/Mean"
+    everything = api.project_hashes("demo", project_root=root).result_hashes
+    assert everything[key.format(config.bootstrap_id)] != everything[key.format(other.bootstrap_id)]
+
+
+def test_raw_file_changed_in_place_is_refused(tmp_path):
+    """The store holds results derived from the old bytes under this
+    sample_id, and nothing could tell them apart afterwards."""
+    root = tmp_path / "proj"
+    _make_processed_project(tmp_path, root)
+    sample = api.list_samples("demo", project_root=root)[0]
+    assert sample.raw_sha256 is not None
+    assert sample.raw_size == sample.path.stat().st_size
+
+    sample.path.write_bytes(sample.path.read_bytes() + b"tampered")
+    api.add_feature("demo", "A300 / A300", project_root=root)  # forces a re-read
+
+    with pytest.raises(ReaderError, match="has changed since it was processed"):
+        api.run_pipeline("demo", "sample001", project_root=root)
+
+
+def test_pack_manifest_records_the_packages_git_state_not_the_cwd(tmp_path, monkeypatch):
+    """`_git_provenance(Path.cwd())` described whatever repository the user
+    launched from, which for a project outside the repo is an unrelated one
+    or none at all."""
+    root = tmp_path / "proj"
+    _make_processed_project(tmp_path, root)
+    monkeypatch.chdir(tmp_path)  # not a git repository
+
+    api.pack_project("demo", project_root=root)
+    manifest = json.loads(next(root.rglob("*.manifest.json")).read_text())
+    assert manifest["environment"]["pylibs_stats_version"]
+    assert manifest["environment_hash"]
+    assert manifest["git_sha"] == manifest["environment"]["git_sha"]  # legacy key agrees
+    assert manifest["git_sha"] is not None  # the package IS in a checkout here
+
+
+def test_regressions_stored_under_a_pre_1_2_0_metric_name_are_still_found(tmp_path, caplog):
+    """A metric name is a zarr path segment, so renaming one hides every
+    regression already stored under the old spelling.
+
+    Found in a real 1.1.0 project: its correlations showed both 1D Gini
+    columns completely empty, because the fits were sitting under
+    "Gini index" and nothing looked there.
+    """
+    root = tmp_path / "proj"
+    csv_path = _make_processed_project(tmp_path, root)
+    api.compute_regressions("demo", csv_path=csv_path, project_root=root, metric=None)
+
+    # rename the stored group to 1.1.0's spelling and strip its stamp
+    column_segment = quote("concentration", safe="")
+    base = root / "results.zarr" / "regressions" / column_segment
+    legacy = base / quote("Gini index", safe="")
+    (base / quote("1D Gini index (values)", safe="")).rename(legacy)
+    for feature_dir in sorted(p for p in legacy.iterdir() if p.is_dir()):
+        array = zarr.open_array(str(feature_dir / "group_mean_x"), mode="a")
+        for key in ("metric_hash", "metric_version", "metric_hash_mixed", "stamp_version"):
+            array.attrs.pop(key, None)
+        array.attrs["metric_name"] = "Gini index"
+
+    with caplog.at_level(logging.WARNING, logger="pylibs_stats"):
+        api.compute_correlations("demo", csv_path=csv_path, project_root=root)
+
+    matrices = api.get_correlations("demo", "concentration", project_root=root)
+    index = matrices.metric_names.index("1D Gini index (values)")
+    assert np.isfinite(np.asarray(matrices.pearson_r)[:, index]).all()  # not an empty column
+
+    # and the user is told those numbers predate the current definition
+    assert [r for r in caplog.records if "definition that has since changed" in r.getMessage()]
+
+    # the old name is mapped to the current one, so callers see one vocabulary
+    results = api.get_regression_results(
+        "demo",
+        column_name="concentration",
+        metric_name="1D Gini index (values)",
+        project_root=root,
+    )
+    assert results
+
+
+def test_a_legacy_tilde_sample_path_is_not_registered_twice(tmp_path, monkeypatch):
+    """A pre-1.2.0 registry can hold a literal "~/..." string, and
+    `Path.resolve()` alone turns that into "<cwd>/~/..." rather than the
+    home directory -- so re-registering the same file would add a duplicate
+    sample, and opening it would fail with the file sitting right there.
+
+    Found on a real project whose samples live under ~/mnt/nas.
+    """
+    home = tmp_path / "home"
+    raw_dir = home / "raw"
+    raw_dir.mkdir(parents=True)
+    raw = raw_dir / "S1.libs"
+    write_libs_file(
+        raw,
+        np.full((4, 4), 10.0),
+        np.array([200.0, 300.0, 400.0, 500.0]),
+        {"HeightPixels": 1, "WidthPixels": 4},
+    )
+    monkeypatch.setenv("HOME", str(home))
+
+    root = tmp_path / "proj"
+    runner.invoke(app, ["project", "create", "demo", "--root", str(root)])
+    _use_peak_table(tmp_path, root, "A,A300,300.0,,,,1\n")
+    api.add_sample("demo", Path("~/raw/S1.libs"), project_root=root)
+
+    # rewrite it the way 1.1.0 stored it: the literal tilde
+    registry = json.loads((root / "registry.json").read_text())
+    registry["samples"]["sample001"]["path"] = "~/raw/S1.libs"
+    (root / "registry.json").write_text(json.dumps(registry))
+
+    api.add_sample("demo", Path("~/raw/S1.libs"), project_root=root)
+    assert len(api.list_samples("demo", project_root=root)) == 1
+
+    # and the file is still found when a step needs to read it
+    api.add_feature("demo", "A300", project_root=root)
+    result = runner.invoke(
+        app, ["project", "run-pipeline", "demo", "sample001", "--root", str(root)]
+    )
+    assert result.exit_code == 0, result.output
