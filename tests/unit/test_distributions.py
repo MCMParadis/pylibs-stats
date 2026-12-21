@@ -11,10 +11,14 @@ from pylibs_stats.core.hashing import canonical_json
 from pylibs_stats.core.pipeline import metrics as metrics_module
 from pylibs_stats.core.pipeline.bin_range import (
     BIN_RANGE_METHODS,
+    BIN_WIDTH_RULES,
     BinningIdentity,
     bin_range_hash,
+    bin_width_rule_hash,
     get_bin_range_spec,
+    get_bin_width_rule,
     medcouple,
+    quantization_step,
     resolve_bin_range,
 )
 from pylibs_stats.core.pipeline.distributions import (
@@ -350,6 +354,157 @@ def test_metric_hash_moves_only_for_metrics_that_depend_on_the_binning():
     spec = SPEC_BY_NAME["2D Gini index"]
     assert metric_identity_hash(spec, more_bins) != metric_identity_hash(spec, default)
     assert metric_identity_hash(spec, other_range) == metric_identity_hash(spec, default)
+
+
+# A quantized-rule digest that moves would stale every result binned with it.
+# `equal` is deliberately folded into no metric hash (the test above pins
+# that its digests are 1.2.0's), but its own identity is pinned all the same.
+PINNED_BIN_WIDTH_RULE_HASHES = {
+    "equal": "8f77d4b01951c78817cff9d0e8262aaf",
+    "quantized": "f60dc72411db6054464731a450d9f917",
+}
+
+
+@pytest.mark.parametrize(("name", "digest"), sorted(PINNED_BIN_WIDTH_RULE_HASHES.items()))
+def test_bin_width_rule_hash_is_stable(name: str, digest: str):
+    assert bin_width_rule_hash(BIN_WIDTH_RULES[name]) == digest
+
+
+def test_every_registered_width_rule_is_pinned():
+    assert set(BIN_WIDTH_RULES) == set(PINNED_BIN_WIDTH_RULE_HASHES)
+
+
+def test_quantized_width_rule_moves_only_bin_dependent_hashes():
+    """`equal` is the binning every existing digest was computed under, so
+    naming it explicitly must change nothing; `quantized` must move exactly
+    the metrics computed from a histogram -- 1D and 2D alike, since it cuts
+    the 2D marginals and joint histogram too -- and none computed from raw
+    values (`Mean`, `c-KL divergence`)."""
+    default = BinningIdentity()
+    equal = BinningIdentity(bin_width_rule=BIN_WIDTH_RULES["equal"])
+    quantized = BinningIdentity(bin_width_rule=BIN_WIDTH_RULES["quantized"])
+    for spec in METRIC_SPECS:
+        assert metric_identity_hash(spec, equal) == metric_identity_hash(spec, default)
+        moved = metric_identity_hash(spec, quantized) != metric_identity_hash(spec, default)
+        assert moved == spec.depends_on_bins, spec.name
+
+
+def test_quantization_step():
+    rng = np.random.default_rng(0)
+    integers = np.round(rng.normal(100.0, 10.0, 5000))
+    assert quantization_step(integers) == pytest.approx(1.0)
+    assert quantization_step(integers * 0.25 + 3.0) == pytest.approx(0.25)
+    # continuous data is never mistaken for a lattice, however large
+    assert quantization_step(rng.normal(size=100_000)) is None
+    # sparse: no two levels adjacent, smallest repeated gap is 2q
+    assert quantization_step(np.array([0.0, 2.0, 4.0, 7.0, 9.0, 11.0])) == pytest.approx(1.0)
+    assert quantization_step(np.array([1.0, 2.0])) is None  # too few levels to tell
+    with pytest.raises(DistributionError, match="equal"):
+        get_bin_width_rule("no-such-rule")
+
+
+def test_quantized_has_no_comb():
+    """The comb: integer values binned at a non-integer width put one level
+    in some bins and two in others. Under `quantized` every bin holds the
+    same number of levels and no interior bin is empty."""
+    rng = np.random.default_rng(1)
+    values = np.round(rng.normal(200.0, 40.0, 50_000))
+
+    comb = compute_distribution_1d(values)
+    width = np.diff(comb.bin_edges)[0]
+    assert width != round(width)  # the premise: a non-integer width
+
+    fixed = compute_distribution_1d(values, bin_width_rule="quantized")
+    edges = fixed.bin_edges
+    widths = np.diff(edges)
+    assert np.allclose(widths, widths[0]) and widths[0] == pytest.approx(math.ceil(width))
+    levels = np.arange(values.min(), values.max() + 1)
+    per_bin = np.histogram(levels, bins=edges)[0]
+    interior = per_bin[1:-1]
+    assert (interior == interior[0]).all()
+    assert (fixed.counts[1:-1] > 0).all()
+    # the last bin can reach past the range; everything inside it is counted
+    inside = (values >= edges[0]) & (values <= edges[-1])
+    assert fixed.counts.sum() == inside.sum()
+    assert fixed.counts.size <= 150 and fixed.n_bins == 150
+    # nothing sits on an edge, and the raw-value metrics are untouched
+    assert np.abs(edges[:, None] - levels[None, :]).min() == pytest.approx(0.5)
+    assert fixed.mean == comb.mean
+    assert fixed.gini == comb.gini
+
+
+def test_quantized_on_continuous_values_is_equal_exactly():
+    values = np.random.default_rng(2).lognormal(0.0, 0.5, 20_000)
+    equal = compute_distribution_1d(values)
+    quantized = compute_distribution_1d(values, bin_width_rule="quantized")
+    assert np.array_equal(equal.counts, quantized.counts)
+    assert np.array_equal(equal.bin_edges, quantized.bin_edges)
+    np.testing.assert_equal(dict(equal.metrics), dict(quantized.metrics))  # NaN == NaN here
+
+
+def test_quantized_2d_keeps_n_bins_per_side_aligned_and_padded_after():
+    """Pearson-CR and d-KL compare the two marginals bin by bin, so each
+    quantized side keeps exactly n_bins bins at a whole-step width, bin 0
+    at its own minimum minus half a step, and its empty bins at the END."""
+    rng = np.random.default_rng(3)
+    num = np.round(rng.normal(300.0, 40.0, 20_000)) + 1.0
+    den = np.round(rng.normal(80.0, 9.0, 20_000)) + 1.0
+
+    equal = compute_distribution_2d(num, den, "a", "b")
+    quantized = compute_distribution_2d(num, den, "a", "b", bin_width_rule="quantized")
+    assert quantized.counts.shape == equal.counts.shape == (150, 150)
+    assert quantized.bin_width_rule == "quantized"
+
+    for edges, side in ((quantized.bin_edges_num, num), (quantized.bin_edges_den, den)):
+        widths = np.diff(edges)
+        assert np.allclose(widths, widths[0]) and widths[0] == round(widths[0]) >= 1
+        assert edges[0] == side.min() - 0.5
+        marginal = np.histogram(side, bins=edges)[0]
+        filled = np.nonzero(marginal)[0]
+        assert filled[0] == 0 and (marginal[filled[-1] + 1 :] == 0).all()  # padding after
+
+    # the denominator's ~80 levels over 150 equal bins leave alternate bins
+    # empty -- the comb -- while the quantized side has no empty bin in its
+    # dense core (the sparse tails can have genuinely unobserved levels)
+    lo, hi = np.quantile(den, [0.01, 0.99])
+    core = (quantized.bin_edges_den[:-1] >= lo) & (quantized.bin_edges_den[1:] <= hi)
+    assert (quantized.counts.sum(axis=0)[core] > 0).all()
+    equal_core = (equal.bin_edges_den[:-1] >= lo) & (equal.bin_edges_den[1:] <= hi)
+    assert not (equal.counts.sum(axis=0)[equal_core] > 0).all()
+
+    for name in ("Pearson-CR", "d-KL divergence"):
+        assert math.isfinite(quantized.metrics[name])
+    # raw-value metric and the stored fences do not move
+    assert quantized.metrics["c-KL divergence"] == equal.metrics["c-KL divergence"]
+    assert quantized.numerator_bounds == equal.numerator_bounds
+
+    # panel B's display has no bins to line up: variable count, no padding
+    display_den = quantized.display_counts.sum(axis=0)
+    assert display_den.size < 150 and display_den[-1] > 0
+
+
+def test_quantized_2d_truncates_a_side_that_needs_one_bin_too_many():
+    """151 levels -- a range of exactly 150 steps, width exactly 1 -- need
+    151 bins once the edges shift by half a step; the top level falls past
+    the last edge and is left out of the joint histogram rather than the
+    width doubling."""
+    num = np.repeat(np.arange(1.0, 152.0), 20)  # levels 1..151
+    den = np.tile(np.arange(1.0, 21.0), 151)
+    distribution = compute_distribution_2d(num, den, "a", "b", bin_width_rule="quantized")
+    assert distribution.bin_edges_num.size == 151
+    assert np.diff(distribution.bin_edges_num)[0] == 1.0
+    assert distribution.bin_edges_num[-1] == 150.5  # level 151 lies past it
+    assert distribution.counts.sum() == np.sum(num <= 150.5) == num.size - 20
+
+
+def test_quantized_2d_on_continuous_values_is_equal_exactly():
+    rng = np.random.default_rng(4)
+    num, den = rng.lognormal(0.0, 0.5, 5000), rng.lognormal(1.0, 0.3, 5000)
+    equal = compute_distribution_2d(num, den, "a", "b")
+    quantized = compute_distribution_2d(num, den, "a", "b", bin_width_rule="quantized")
+    for field in ("counts", "bin_edges_num", "bin_edges_den", "display_counts"):
+        assert np.array_equal(getattr(equal, field), getattr(quantized, field)), field
+    np.testing.assert_equal(dict(equal.metrics), dict(quantized.metrics))
 
 
 def test_gini_index_rejects_negative_input_not_just_a_negative_result():

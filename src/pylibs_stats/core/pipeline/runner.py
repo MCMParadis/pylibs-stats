@@ -75,6 +75,7 @@ def run_pipeline(
     batchsize: int | None = None,
     n_processes: int = 1,
     bin_range_method: str | None = None,
+    bin_width_rule: str | None = None,
 ) -> PipelineResult:
     """Run every pipeline Step (feature computation, spectrum statistics,
     1D distribution metrics, 2D distribution metrics for ratio features) for
@@ -95,7 +96,11 @@ def run_pipeline(
     worker. `<= 0` uses every CPU available to this process (see
     `core.runs.executor.resolve_n_processes`). For scaling across *samples*
     instead (e.g. many-sample, cluster-deployed projects), see
-    `run_pipeline_batch` -- the two don't compose (see its docstring)."""
+    `run_pipeline_batch` -- the two don't compose (see its docstring).
+
+    `bin_range_method`/`bin_width_rule` choose the 1D histogram's binning
+    (see `pipeline.bin_range`); the width rule also cuts the 2D marginals
+    and joint histogram, so it reaches both distribution steps."""
     logger.info("Running pipeline for sample %r", sample_id)
     project = Project.load(project_root)
     _log_version_drift(project.registry)
@@ -111,8 +116,18 @@ def run_pipeline(
     steps: list[Step] = [
         FeatureStep(table),
         SpectrumStatsStep(),
-        Distribution1DStep(n_processes, pool=pool, bin_range_method=bin_range_method),
-        Distribution2DStep(n_processes, pool=pool, bin_range_method=bin_range_method),
+        Distribution1DStep(
+            n_processes,
+            pool=pool,
+            bin_range_method=bin_range_method,
+            bin_width_rule=bin_width_rule,
+        ),
+        Distribution2DStep(
+            n_processes,
+            pool=pool,
+            bin_range_method=bin_range_method,
+            bin_width_rule=bin_width_rule,
+        ),
     ]
 
     # is_done() is re-checked immediately before each step, not all upfront --
@@ -194,6 +209,7 @@ class _BatchState:
     capdata: int | None
     batchsize: int | None
     bin_range_method: str | None = None
+    bin_width_rule: str | None = None
 
 
 _STATE: _BatchState | None = None
@@ -205,6 +221,7 @@ def init_worker(
     capdata: int | None,
     batchsize: int | None,
     bin_range_method: str | None = None,
+    bin_width_rule: str | None = None,
 ) -> None:
     """`ProcessPoolExecutor` initializer (also called directly, once, for
     the sequential `n_processes<=1` path): stash this batch's read-only
@@ -219,6 +236,7 @@ def init_worker(
         capdata=capdata,
         batchsize=batchsize,
         bin_range_method=bin_range_method,
+        bin_width_rule=bin_width_rule,
     )
 
 
@@ -238,6 +256,7 @@ def compute_sample(index: int) -> PipelineResult:
         batchsize=state.batchsize,
         n_processes=1,
         bin_range_method=state.bin_range_method,
+        bin_width_rule=state.bin_width_rule,
     )
 
 
@@ -258,6 +277,7 @@ def run_pipeline_batch(
     bin_range_method: str | None = None,
     worker_index: int = 0,
     n_workers: int = 1,
+    bin_width_rule: str | None = None,
 ) -> PipelineBatchResult:
     """Run `run_pipeline` for every sample in `sample_ids` (default: every
     registered sample, `sorted(project.registry.samples)` -- deterministic
@@ -327,7 +347,14 @@ def run_pipeline_batch(
         on_result=lambda _index, result: results.append(result),
         n_processes=n_processes,
         initializer=init_worker,
-        initargs=(resolved_sample_ids, project_root, capdata, batchsize, bin_range_method),
+        initargs=(
+            resolved_sample_ids,
+            project_root,
+            capdata,
+            batchsize,
+            bin_range_method,
+            bin_width_rule,
+        ),
     )
 
     failed_sample_ids = [resolved_sample_ids[i] for i in exec_result.failed_indices]

@@ -4,6 +4,70 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0]
+
+### Added
+
+- **Quantization-aware histogram bins**, opt-in: `--bin-width-rule
+  quantized` on `run-pipeline`, `run-pipeline-batch` and
+  `add-bootstrap-config` (`bin_width_rule=` in the api and DSL;
+  `pylibs-stats bin-width-rules` lists the rules). A feature built from raw
+  detector counts takes whole-number values, while the default width,
+  `range / 150`, usually does not: some bins then hold one integer level and
+  others two, and narrow distributions show a regular comb that says
+  nothing about the sample. `quantized` detects the step the values lie on,
+  rounds the width up to a multiple of it and puts the edges halfway
+  between levels, so every bin holds the same number of levels. The
+  histogram can then hold fewer than 150 bins (or one more), and the legend
+  shows the new width. Its last bin can reach past the range's upper limit
+  by less than one bin, and every value inside it is counted, so that bin
+  is as complete as the others. Values not on a lattice -- every ratio feature, for
+  instance -- get the default bins unchanged.
+
+  A ratio feature's 2D distribution follows the same rule with one
+  difference: Pearson-CR and d-KL compare the numerator's and the
+  denominator's histograms bin by bin, so each quantized side keeps exactly
+  150 bins, still starting at its own minimum. A side that needs fewer is
+  padded with empty bins after its data. In the one case a side needs 151
+  -- a range of exactly 150 steps -- its top level is left out of the 2D
+  histograms rather than the width doubling. Panel B's joint-density plot
+  and marginal bars use the 1D-style bins over each side's display window,
+  so they lose the comb without gaining an empty band.
+
+  Only metrics computed from a histogram move: the mode, the counts at
+  mean/median/mode, the counts Gini, the 1D Shannon entropy and the fitted
+  Gaussian in 1D; the 2D Gini, the 2D Shannon entropy, Pearson-CR and d-KL
+  in 2D. d-KL moves most: under `equal`, a side with fewer levels than bins
+  leaves every other bin empty, and the divergence measured that comb. Mean,
+  median, standard deviation, both Gini (values) and c-KL metrics do not
+  move. The default rule, `equal`, is 1.2.0's binning bit for bit and enters no
+  stored hash, so no existing result goes stale. Switching rule recomputes
+  only the 1D distributions on the next run; for a bootstrap config the
+  rule is part of the run's identity, as the range method is.
+
+### Deprecated
+
+- The two removals 1.2.0 announced for this release are postponed to
+  1.4.0: the `window="skew"|"full"` keyword of `compute_distribution_1d`
+  (use `bin_range_method`), and the legacy metric name `"Gini index"`
+  (use `"1D Gini index (values)"`), which also keeps a 1.1.0 project's
+  regressions stored under that name readable. Both still work and still
+  warn; the warnings now name 1.4.0.
+
+### Fixed
+
+- **Report axes no longer claim the values are normalized.** Every value
+  axis read "Normalized intensity / a.u.", but nothing in pylibs-stats
+  normalizes a feature, and a ratio or a transform is not an intensity at
+  all. A bare peak's map colourbar and histogram axis now read "Intensity /
+  a.u." (the net peak intensity, in raw detector counts), a ratio feature's
+  "Intensity ratio" (it has no unit), and any other composite -- a log/exp
+  transform, a sum -- "Feature value". The diagnostic spectra read
+  "Intensity / a.u.".
+- The Gaussian fit no longer raises when its starting width falls outside
+  its own bounds; it starts from the nearest feasible width instead. A
+  feasible start, which every `equal`-binned fit had, is unchanged.
+
 ## [1.2.0]
 
 ### Changed

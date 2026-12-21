@@ -316,6 +316,58 @@ def test_project_lifecycle_happy_path(tmp_path):
     assert (root / "reports" / "sample001_features.pdf").exists()
 
 
+def test_feature_report_labels_each_kind_of_feature_by_what_it_is(tmp_path, monkeypatch):
+    """Nothing normalizes a feature, so no axis may say "Normalized": a bare
+    peak is an intensity in a.u., a ratio a unitless intensity ratio, and a
+    transform or other composite a neutral feature value -- on the PNG and
+    on the PDF page alike."""
+    from pylibs_stats.core.reporting import figures, pdf
+
+    root = tmp_path / "proj"
+    runner.invoke(app, ["project", "create", "demo", "--root", str(root)])
+    libs_path = tmp_path / "sample01.libs"
+    rng = np.random.default_rng(0)
+    data = np.ones((4, 4)) + rng.integers(0, 50, size=(4, 4))
+    write_libs_file(
+        libs_path,
+        data=data,
+        wavelengths=np.array([200.0, 300.0, 400.0, 500.0]),
+        params={"WidthPixels": 2, "HeightPixels": 2},
+    )
+    runner.invoke(app, ["project", "add-sample", "demo", str(libs_path), "--root", str(root)])
+    _use_peak_table(tmp_path, root, "A,A300,300.0,,,,1\nB,B400,400.0,,,,1\n")
+    expected = {
+        "A300": figures.INTENSITY_LABEL,
+        "A300 / B400": figures.RATIO_LABEL,
+        "log(A300 / B400)": figures.FEATURE_VALUE_LABEL,
+        "A300 + B400": figures.FEATURE_VALUE_LABEL,
+    }
+    for expression in expected:
+        api.add_feature("demo", expression, project_root=root)
+    api.run_pipeline("demo", "sample001", project_root=root)
+
+    seen: dict[str, list[str]] = {"png": [], "pdf": []}
+
+    def recording(kind, draw):
+        def wrapper(*args, **kwargs):
+            seen[kind].append(kwargs["value_label"])
+            return draw(*args, **kwargs)
+
+        return wrapper
+
+    monkeypatch.setattr(
+        figures, "_draw_feature_diagnostics", recording("png", figures._draw_feature_diagnostics)
+    )
+    monkeypatch.setattr(
+        pdf, "_draw_feature_diagnostics", recording("pdf", pdf._draw_feature_diagnostics)
+    )
+    api.generate_feature_report("demo", "sample001", project_root=root, save_pdf=True)
+
+    assert seen["png"] == seen["pdf"] == list(expected.values())
+    assert figures.INTENSITY_LABEL == "Intensity / a.u."
+    assert figures.RATIO_LABEL == "Intensity ratio"
+
+
 def test_project_lifecycle_error_boundaries(tmp_path):
     root = tmp_path / "proj"  # project never created
 
@@ -2989,6 +3041,116 @@ def test_bin_range_method_reaches_storage_and_reprocesses(tmp_path):
     )
     assert bad.exit_code == 1
     assert "skewness_adaptive" in bad.output  # names what IS registered
+
+
+def test_bin_width_rule_reaches_storage_and_reprocesses_only_distributions(tmp_path):
+    """Same journey as the range method above: the rule must reach the
+    worker, be recorded, stale the 1D result -- and nothing upstream of it.
+    The features need no re-streaming for a binning change."""
+    root = tmp_path / "proj"
+    _make_processed_project(tmp_path, root)
+
+    first = api.get_distribution_1d("demo", "sample001", "feature001", project_root=root)
+    assert first.bin_width_rule == "equal"  # absent before 1.3.0 reads back as equal
+
+    def run(rule: str):
+        return runner.invoke(
+            app,
+            [
+                "project",
+                "run-pipeline",
+                "demo",
+                "sample001",
+                "--root",
+                str(root),
+                "--bin-width-rule",
+                rule,
+            ],
+        )
+
+    result = run("quantized")
+    assert result.exit_code == 0, result.output
+    assert "ran: distribution_1d" in result.output
+    assert "features" in result.output.split("skipped (already computed):")[1]
+    second = api.get_distribution_1d("demo", "sample001", "feature001", project_root=root)
+    assert second.bin_width_rule == "quantized"
+    assert second.mean == first.mean
+
+    again = run("quantized")
+    assert "ran:" not in again.output  # current, so nothing reruns
+
+    back = run("equal")
+    assert "ran: distribution_1d" in back.output
+    restored = api.get_distribution_1d("demo", "sample001", "feature001", project_root=root)
+    assert np.array_equal(restored.counts, first.counts)
+
+    bad = run("no-such-rule")
+    assert bad.exit_code == 1
+    assert "quantized" in bad.output  # names what IS registered
+
+
+def test_bin_width_rule_reaches_the_2d_step(tmp_path):
+    """A ratio feature's 2D distribution is binned by the rule too, so a
+    switch reruns both distribution steps -- and still keeps exactly n_bins
+    bins per marginal, which Pearson-CR and d-KL compare bin by bin."""
+    root = tmp_path / "proj"
+    _setup_bootstrap_project(tmp_path, root)  # feature002 is a ratio
+    before = api.get_distribution_2d("demo", "sample001", "feature002", project_root=root)
+    assert before.bin_width_rule == "equal"
+
+    result = runner.invoke(
+        app,
+        [
+            "project",
+            "run-pipeline",
+            "demo",
+            "sample001",
+            "--root",
+            str(root),
+            "--bin-width-rule",
+            "quantized",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert "ran: distribution_1d, distribution_2d" in result.output
+    after = api.get_distribution_2d("demo", "sample001", "feature002", project_root=root)
+    assert after.bin_width_rule == "quantized"
+    assert after.counts.shape == before.counts.shape
+    assert after.metrics["c-KL divergence"] == before.metrics["c-KL divergence"]
+
+
+def test_bootstrap_identity_includes_the_bin_width_rule(tmp_path):
+    root = tmp_path / "proj"
+    _setup_bootstrap_project(tmp_path, root)
+    default = api.add_bootstrap_config("demo", "random", npix=4, n_iterations=2, project_root=root)
+    quantized = api.add_bootstrap_config(
+        "demo", "random", npix=4, n_iterations=2, project_root=root, bin_width_rule="quantized"
+    )
+    assert default.bin_width_rule == "equal"
+    assert quantized.bootstrap_id != default.bootstrap_id
+
+    # and it must reach the iteration workers, not just the registry
+    first = api.run_bootstrap("demo", "sample001", quantized.bootstrap_id, project_root=root)
+    assert first.n_newly_computed == 2
+    attrs = zarr.open_group(str(root / "results.zarr"), mode="r")[
+        f"sample001/bootstrap/{quantized.bootstrap_id}/metrics"
+    ].attrs
+    assert attrs["bin_width_rule"] == "quantized"
+    # the ratio feature's 2D metrics were computed under the rule as well
+    metrics = zarr.open_group(str(root / "results.zarr"), mode="r")[
+        f"sample001/bootstrap/{quantized.bootstrap_id}/metrics"
+    ][:]
+    assert np.isfinite(metrics[:, 1, METRIC_NAMES.index("2D Gini index")]).all()
+    again = api.run_bootstrap("demo", "sample001", quantized.bootstrap_id, project_root=root)
+    assert again.n_newly_computed == 0  # its own stamp reads back as current
+
+
+def test_bin_width_rules_command_lists_them(tmp_path):
+    result = runner.invoke(app, ["bin-width-rules"])
+    assert result.exit_code == 0, result.output
+    for info in api.list_bin_width_rules():
+        assert info.name in result.output and info.hash in result.output
+    assert "equal  v1" in result.output and "(default)" in result.output
 
 
 def test_bootstrap_identity_includes_the_bin_range_method(tmp_path):

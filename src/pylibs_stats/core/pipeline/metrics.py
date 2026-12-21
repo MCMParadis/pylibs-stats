@@ -36,7 +36,12 @@ import numpy as np
 from pylibs_stats.core.exceptions import MetricRegistryError
 from pylibs_stats.core.hashing import content_hash
 from pylibs_stats.core.logging import get_logger
-from pylibs_stats.core.pipeline.bin_range import BinningIdentity, bin_range_hash
+from pylibs_stats.core.pipeline.bin_range import (
+    DEFAULT_BIN_WIDTH_RULE,
+    BinningIdentity,
+    bin_range_hash,
+    bin_width_rule_hash,
+)
 
 logger = get_logger(__name__)
 
@@ -361,7 +366,7 @@ DESCRIPTIVE_METRIC_NAMES: frozenset[str] = frozenset(
 )
 
 # Read-only: a legacy name resolves to its current one, never the reverse.
-# Nothing ever WRITES a legacy name. Removed in 1.3.0.
+# Nothing ever WRITES a legacy name. Removed in 1.4.0.
 METRIC_ALIASES: dict[str, str] = {"Gini index": "1D Gini index (values)"}
 
 # What 1.1.0 computed, frozen. Used only to synthesize the stamp a pre-1.2.0
@@ -441,6 +446,13 @@ def metric_identity_hash(spec: MetricSpec, binning: BinningIdentity) -> str:
     }
     if spec.depends_on_bins:
         payload["n_bins"] = binning.n_bins
+        # Only a non-default rule enters the payload: `equal` is 1.2.0's
+        # binning, so leaving it out keeps every existing digest unchanged
+        # (pinned in test_distributions.py) and no stored result goes stale.
+        # Both kinds: the rule cuts the 1D histogram and the 2D marginals and
+        # joint histogram alike.
+        if binning.bin_width_rule.name != DEFAULT_BIN_WIDTH_RULE:
+            payload["bin_width_rule_hash"] = bin_width_rule_hash(binning.bin_width_rule)
     if spec.depends_on_range:
         payload["bin_range_hash"] = bin_range_hash(binning.bin_range)
     return content_hash(payload)
@@ -483,7 +495,7 @@ def resolve_metric_name(name: str, *, warn: bool = True) -> str:
         return name
     if warn:
         warnings.warn(
-            f"Metric {name!r} is now {target!r}, and will stop resolving in 1.3.0. "
+            f"Metric {name!r} is now {target!r}, and will stop resolving in 1.4.0. "
             "In 1.1.0 it was computed over raw per-scan values; "
             f"{'1D Gini index (counts)'!r} is the bin-counts version the paper describes.",
             DeprecationWarning,

@@ -34,6 +34,30 @@ INVARIANT: `skewness_adaptive` version 1 reproduces 1.1.0's `window="skew"`
 bit for bit, and `full` reproduces `window="full"`. Every stored value in
 every existing project depends on it; `tests/unit/test_distributions.py`
 pins it and the golden fixture checks it across a real dataset.
+
+**Bin width rules.** The range method decides WHERE the histogram sits; the
+bin width rule (`BIN_WIDTH_RULES`) decides how it is cut. `equal` splits the
+range into exactly `n_bins` equal bins. `quantized` is for values that lie on
+a lattice -- a feature that is a difference of raw integer detector counts is
+quantized with step q = 1 -- where a width that is not a multiple of q puts
+one level in some bins and two in others, drawing a regular comb that says
+nothing about the sample. It rounds the width UP to a multiple of q and puts
+the edges halfway between levels, so every bin holds the same number of
+levels; values that are not on a lattice get `equal`'s bins unchanged.
+
+A rule cuts two ways. `edges` serves a histogram that stands alone (the 1D
+histogram, panel B's display): its bin count follows from the width.
+`fixed_count_edges` serves the 2D marginals, which Pearson-CR and d-KL
+compare bin by bin, so both sides need exactly `n_bins` bins that line up:
+bin 0 still starts at each side's minimum, a side that needs fewer bins is
+padded with empty ones AFTER its data, and in the one case it needs
+`n_bins + 1` (a width already a whole number of steps, plus the half-step
+shift) the last level's scans fall past the final edge and are dropped --
+the tail is truncated rather than the width changed.
+
+INVARIANT: `equal` version 1 is 1.2.0's binning bit for bit, and its
+identity is folded into no hash (see `metrics.metric_identity_hash`), so
+introducing the rule moved no stored value and staled no existing result.
 """
 
 import functools
@@ -53,6 +77,7 @@ from pylibs_stats.core.hashing import content_hash
 # identity -- the range method is the other half.
 DEFAULT_N_BINS = 150
 DEFAULT_BIN_RANGE_METHOD = "skewness_adaptive"
+DEFAULT_BIN_WIDTH_RULE = "equal"
 
 # What 1.1.0's `window=` keyword maps to. Kept working for one minor version.
 WINDOW_ALIASES = {"skew": "skewness_adaptive", "full": "full"}
@@ -69,6 +94,26 @@ class BinRangeSpec:
 
 
 @dataclass(frozen=True)
+class BinWidthRule:
+    """One registered way of cutting a bin range into bins.
+
+    `edges(values, vmin, vmax, n_bins)` returns explicit bin edges, or None
+    for "the `n_bins` equal bins `np.histogram(..., range=(vmin, vmax))`
+    builds itself" -- returning None rather than an equivalent `linspace` is
+    what keeps `equal` bit-identical to 1.2.0, since numpy's own binning of
+    a uniform range is not guaranteed to agree with explicit edges at the
+    last ulp.
+    """
+
+    name: str
+    version: int
+    description: str
+    edges: Callable[[np.ndarray, float, float, int], np.ndarray | None]
+    # Exactly `n_bins + 1` edges, or None -- see the module docstring.
+    fixed_count_edges: Callable[[np.ndarray, float, float, int], np.ndarray | None]
+
+
+@dataclass(frozen=True)
 class BinningIdentity:
     """Everything about the binning that a metric's value can depend on.
 
@@ -79,6 +124,9 @@ class BinningIdentity:
     n_bins: int = DEFAULT_N_BINS
     bin_range: "BinRangeSpec" = field(
         default_factory=lambda: BIN_RANGE_METHODS[DEFAULT_BIN_RANGE_METHOD]
+    )
+    bin_width_rule: "BinWidthRule" = field(
+        default_factory=lambda: BIN_WIDTH_RULES[DEFAULT_BIN_WIDTH_RULE]
     )
 
 
@@ -426,3 +474,124 @@ def skew_adjusted_bounds(values: np.ndarray, whisker: float = 1.5) -> tuple[floa
     return resolve_bin_range(
         values, _spec("skewness_adaptive", 1, _skewness_adaptive_fence, whisker=whisker)
     )
+
+
+def quantization_step(values: np.ndarray, rel_tol: float = 1e-9) -> float | None:
+    """Spacing q of the lattice `values` lie on, or None if they are continuous.
+
+    q is the smallest repeated positive difference between the sorted unique
+    values, ignoring differences below `rel_tol` times the largest magnitude
+    (floating-point noise). In a large continuous sample some tiny
+    differences also repeat by chance, so q is accepted only if EVERY value
+    lies on the lattice `min + k*q` -- continuous data is never treated as
+    quantized by accident. When no two levels happen to be adjacent (sparse
+    data), q/2 to q/4 are tried as well.
+    """
+    finite = values[np.isfinite(values)]
+    unique = np.unique(finite)
+    if unique.size < 3:
+        return None
+    tol = rel_tol * float(np.abs(unique).max())
+    unique = unique[np.r_[True, np.diff(unique) > tol]]
+    gaps = np.sort(np.diff(unique))
+    repeated = np.nonzero(np.diff(gaps) <= tol)[0]
+    if not repeated.size:
+        return None
+    span = float(unique[-1] - unique[0])
+    for divisor in (1, 2, 3, 4):
+        q = float(gaps[repeated[0]]) / divisor
+        # remove the rounding error accumulated over the span
+        q = span / round(span / q)
+        steps = (unique - unique[0]) / q
+        if float(np.abs(steps - np.round(steps)).max()) < 1e-3:
+            return q
+    return None
+
+
+def _equal_edges(values: np.ndarray, vmin: float, vmax: float, n_bins: int) -> None:
+    return None
+
+
+def _quantized_width(
+    values: np.ndarray, vmin: float, vmax: float, n_bins: int
+) -> tuple[float, float] | None:
+    """`(q, width)`: the lattice step and the target width `(vmax - vmin) /
+    n_bins` rounded UP to a whole number of steps; None for continuous
+    values or an empty range."""
+    if not vmax > vmin:
+        return None
+    q = quantization_step(values)
+    if q is None:
+        return None
+    target_width = (vmax - vmin) / n_bins
+    return q, q * max(1, math.ceil(target_width / q - 1e-9))
+
+
+def _quantized_edges(
+    values: np.ndarray, vmin: float, vmax: float, n_bins: int
+) -> np.ndarray | None:
+    """Width rounded up to a multiple of q, edges halfway between levels.
+
+    `vmin` is a real data value (`resolve_bin_range` narrows every fence to
+    one), so it is a level, and `vmin - q/2 + k*width` keeps every level
+    clear of every edge. The bin count follows from the width -- at most
+    `n_bins`, or one more when the width was already a multiple of q and
+    the half-level shift needs an extra bin to reach `vmax`.
+    """
+    found = _quantized_width(values, vmin, vmax, n_bins)
+    if found is None:
+        return None
+    q, width = found
+    n = math.ceil((vmax - vmin + q) / width - 1e-9)
+    return vmin - q / 2 + width * np.arange(n + 1)
+
+
+def _quantized_fixed_count_edges(
+    values: np.ndarray, vmin: float, vmax: float, n_bins: int
+) -> np.ndarray | None:
+    """The same width and offset as `_quantized_edges`, but always exactly
+    `n_bins` bins: empty ones pad the end, and a level past the last edge
+    is truncated (see the module docstring)."""
+    found = _quantized_width(values, vmin, vmax, n_bins)
+    if found is None:
+        return None
+    q, width = found
+    return vmin - q / 2 + width * np.arange(n_bins + 1)
+
+
+BIN_WIDTH_RULES: dict[str, BinWidthRule] = {
+    rule.name: rule
+    for rule in (
+        BinWidthRule(
+            "equal",
+            1,
+            "exactly n_bins equal-width bins over the range (default)",
+            _equal_edges,
+            _equal_edges,
+        ),
+        BinWidthRule(
+            "quantized",
+            1,
+            "for values on a lattice (e.g. integer counts): width rounded up to a "
+            "multiple of the step, edges between levels; otherwise as 'equal'",
+            _quantized_edges,
+            _quantized_fixed_count_edges,
+        ),
+    )
+}
+
+
+def get_bin_width_rule(name: str) -> BinWidthRule:
+    """Look a rule up by the name a user types. Unknown names raise."""
+    rule = BIN_WIDTH_RULES.get(name)
+    if rule is None:
+        raise DistributionError(
+            f"Unknown bin width rule {name!r}. Registered: {', '.join(sorted(BIN_WIDTH_RULES))}."
+        )
+    return rule
+
+
+def bin_width_rule_hash(rule: BinWidthRule) -> str:
+    """Identity of a width rule: its name and version (the function is not
+    hashed, for the same reason as `bin_range_hash`)."""
+    return content_hash({"name": rule.name, "version": rule.version})

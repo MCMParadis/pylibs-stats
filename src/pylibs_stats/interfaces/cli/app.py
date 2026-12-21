@@ -7,7 +7,7 @@ from pylibs_stats.core import api
 from pylibs_stats.core.api import DEFAULT_SCHEME
 from pylibs_stats.core.exceptions import ProjectError, PylibsError
 from pylibs_stats.core.logging import LOG_FILENAME
-from pylibs_stats.core.pipeline.bin_range import DEFAULT_BIN_RANGE_METHOD
+from pylibs_stats.core.pipeline.bin_range import DEFAULT_BIN_RANGE_METHOD, DEFAULT_BIN_WIDTH_RULE
 from pylibs_stats.interfaces.dsl.runner import run_script
 
 # How many unexplained skipped fits to name on the console before summarising
@@ -412,6 +412,12 @@ def project_run_pipeline(
         "--bin-range-method",
         help="How the histogram's bin range is chosen (see `pylibs-stats bin-range-methods`).",
     ),
+    bin_width_rule: str = typer.Option(
+        DEFAULT_BIN_WIDTH_RULE,
+        "--bin-width-rule",
+        help="How the 1D histogram's range is cut into bins; 'quantized' removes the comb "
+        "integer-count features show (see `pylibs-stats bin-width-rules`).",
+    ),
 ) -> None:
     """Run every pipeline step (feature computation, spectrum statistics) for
     a sample and write results to <root>/results.zarr. Each step is skipped
@@ -425,6 +431,7 @@ def project_run_pipeline(
             batchsize=batchsize,
             n_processes=n_processes,
             bin_range_method=bin_range_method,
+            bin_width_rule=bin_width_rule,
         )
     except PylibsError as exc:
         typer.echo(f"Error: {exc}", err=True)
@@ -479,6 +486,12 @@ def project_run_pipeline_batch(
         "--bin-range-method",
         help="How the histogram's bin range is chosen (see `pylibs-stats bin-range-methods`).",
     ),
+    bin_width_rule: str = typer.Option(
+        DEFAULT_BIN_WIDTH_RULE,
+        "--bin-width-rule",
+        help="How the 1D histogram's range is cut into bins; 'quantized' removes the comb "
+        "integer-count features show (see `pylibs-stats bin-width-rules`).",
+    ),
 ) -> None:
     """Run run-pipeline for many samples at once (default: every registered
     sample), optionally in parallel -- the across-sample counterpart to
@@ -494,6 +507,7 @@ def project_run_pipeline_batch(
             worker_index=worker_index,
             n_workers=n_workers,
             bin_range_method=bin_range_method,
+            bin_width_rule=bin_width_rule,
         )
     except PylibsError as exc:
         typer.echo(f"Error: {exc}", err=True)
@@ -1126,6 +1140,12 @@ def project_add_bootstrap_config(
         "--bin-range-method",
         help="How the histogram's bin range is chosen (see `pylibs-stats bin-range-methods`).",
     ),
+    bin_width_rule: str = typer.Option(
+        DEFAULT_BIN_WIDTH_RULE,
+        "--bin-width-rule",
+        help="How the 1D histogram's range is cut into bins; 'quantized' removes the comb "
+        "integer-count features show (see `pylibs-stats bin-width-rules`).",
+    ),
     root: Path | None = typer.Option(
         None,
         "--root",
@@ -1143,6 +1163,7 @@ def project_add_bootstrap_config(
             n_iterations=n_iterations,
             base_seed=base_seed,
             bin_range_method=bin_range_method,
+            bin_width_rule=bin_width_rule,
             shuffle=shuffle,
             project_root=root,
         )
@@ -1556,6 +1577,16 @@ def bin_range_methods() -> None:
         default = "  (default)" if info.is_default else ""
         typer.echo(f"{info.name}  v{info.version}  {info.hash}{default}")
         typer.echo(f"    {params}")
+
+
+@app.command("bin-width-rules")
+def bin_width_rules() -> None:
+    """List the registered histogram bin-width rules: how a bin range is
+    cut into bins."""
+    for info in api.list_bin_width_rules():
+        default = "  (default)" if info.is_default else ""
+        typer.echo(f"{info.name}  v{info.version}  {info.hash}{default}")
+        typer.echo(f"    {info.description}")
 
 
 @app.command("convert-ele-to-libs")

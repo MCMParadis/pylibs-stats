@@ -82,6 +82,17 @@ COLORBAR_WIDTH = 0.0125
 A4_SIZE = (8.27, 11.69)
 
 
+# What a feature's values are, for its value axes (panel (A)'s colorbar,
+# panel (C)'s x axis). Nothing normalizes a feature: a bare peak is the net
+# peak intensity (peak max minus continuum min, in raw detector counts), so
+# arbitrary units; a ratio of two such intensities has no unit at all; any
+# other composite (a log/exp transform, a sum) gets the neutral label.
+# `report.feature_value_label` picks one per feature.
+INTENSITY_LABEL = "Intensity / a.u."
+RATIO_LABEL = "Intensity ratio"
+FEATURE_VALUE_LABEL = "Feature value"
+
+
 def _colorbar_x0(fig: Figure, ax: Axes) -> float:
     """The x0 `_make_colorbar_axes` would carve out of `ax` for its colorbar,
     without actually mutating `ax` -- lets a caller align a *different*
@@ -140,7 +151,7 @@ def _draw_feature_map(
     title: str,
     width_img: float | None = None,
     height_img: float | None = None,
-    clabel: str = "Normalized intensity / a.u.",
+    clabel: str = INTENSITY_LABEL,
     correction: float = 1.9,
     cax: Axes | None = None,
     vmin: float | None = None,
@@ -206,7 +217,7 @@ def plot_feature_map(
     title: str,
     width_img: float | None = None,
     height_img: float | None = None,
-    clabel: str = "Normalized intensity / a.u.",
+    clabel: str = INTENSITY_LABEL,
     correction: float = 1.9,
     figsize: tuple[float, float] = (7, 5),
     mask: np.ndarray | None = None,
@@ -281,7 +292,7 @@ def _draw_diagnostic_spectra(
             ax.set_ylim(0, peak_height / y_fill)
 
     ax.set_xlabel("Wavelength / nm", fontsize=12)
-    ax.set_ylabel("Normalized intensity / a.u.", fontsize=12)
+    ax.set_ylabel(INTENSITY_LABEL, fontsize=12)
     ax.set_title(title, fontsize=14, fontweight="bold", pad=15)
     ax.ticklabel_format(axis="y", style="scientific", scilimits=(0, 0))
     ax.tick_params(labelsize=11)
@@ -323,7 +334,7 @@ def _draw_distribution(
     ax: Axes,
     stats: Distribution1D,
     title: str,
-    clabel: str = "Normalized intensity / a.u.",
+    clabel: str = INTENSITY_LABEL,
     y_fill: float = 1 / 1.5,
     cax: Axes | None = None,
     vmin: float | None = None,
@@ -451,7 +462,7 @@ def _draw_distribution(
 def plot_distribution(
     stats: Distribution1D,
     title: str,
-    clabel: str = "Normalized intensity / a.u.",
+    clabel: str = INTENSITY_LABEL,
     figsize: tuple[float, float] = (7, 5),
 ) -> Figure:
     """Build the distribution figure for a feature from its precomputed
@@ -698,7 +709,7 @@ def _draw_feature_diagnostics(
     dist_stats: Distribution1D | None,
     top: float = 0.90,
     bottom: float = 0.08,
-    value_label: str = "Normalized intensity / a.u.",
+    value_label: str = INTENSITY_LABEL,
     vmin: float | None = None,
     vmax: float | None = None,
     extend: str | None = None,
@@ -713,7 +724,8 @@ def _draw_feature_diagnostics(
     width below. `top`/`bottom` constrain how much of the figure's height
     the panels occupy, leaving room above for a suptitle and below for a
     caption. `value_label` labels panel (A)'s colorbar and panel (C)'s
-    x-axis -- defaults to raw intensity, but a derived quantity (e.g. a
+    x-axis -- defaults to a bare peak's intensity; a ratio, a transform or
+    a derived quantity (e.g. a
     regression's predicted external property) can override it. Panel (B)'s
     column gets extra width over panel (A)'s when it's a joint-density plot
     (not a diagnostic-spectra one) -- `_draw_joint_distribution` forces itself
@@ -854,7 +866,7 @@ def plot_feature_diagnostics(
     figsize: tuple[float, float] = A4_SIZE,
     top: float = 0.90,
     bottom: float = 0.08,
-    value_label: str = "Normalized intensity / a.u.",
+    value_label: str = INTENSITY_LABEL,
     vmin: float | None = None,
     vmax: float | None = None,
     extend: str | None = None,

@@ -27,6 +27,7 @@ from pylibs_stats.core.pipeline.bin_range import (
     DEFAULT_N_BINS,
     BinningIdentity,
     get_bin_range_spec,
+    get_bin_width_rule,
 )
 from pylibs_stats.core.pipeline.bootstrap import compute
 from pylibs_stats.core.pipeline.bootstrap.compute import RatioRawData
@@ -190,7 +191,9 @@ def run_bootstrap(
     feature_hashes = {fid: all_feature_hashes.get(fid) for fid in feature_ids}
 
     binning = BinningIdentity(
-        n_bins=DEFAULT_N_BINS, bin_range=get_bin_range_spec(config.bin_range_method)
+        n_bins=DEFAULT_N_BINS,
+        bin_range=get_bin_range_spec(config.bin_range_method),
+        bin_width_rule=get_bin_width_rule(config.bin_width_rule),
     )
     expected_stamp = stamps.current_stamp(binning, "all")
     existing_arrays = store.get_bootstrap_arrays(sample_id, bootstrap_id)
@@ -288,6 +291,7 @@ def run_bootstrap(
             n_cols,
             mask,
             config.bin_range_method,
+            config.bin_width_rule,
         ),
     )
     writer.flush()

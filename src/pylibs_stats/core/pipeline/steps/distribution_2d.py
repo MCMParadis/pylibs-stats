@@ -41,9 +41,11 @@ from pylibs_stats.core.logging import get_logger
 from pylibs_stats.core.pipeline import stamps
 from pylibs_stats.core.pipeline.bin_range import (
     DEFAULT_BIN_RANGE_METHOD,
+    DEFAULT_BIN_WIDTH_RULE,
     DEFAULT_N_BINS,
     BinningIdentity,
     get_bin_range_spec,
+    get_bin_width_rule,
 )
 from pylibs_stats.core.pipeline.distributions import Distribution2D, compute_distribution_2d
 from pylibs_stats.core.project.registry import Registry
@@ -60,18 +62,27 @@ class _WorkerState:
     feature_ids: list[str]
     ratio_raw: RatioRawData
     bin_range_method: str
+    bin_width_rule: str
 
 
 _STATE: _WorkerState | None = None
 
 
-def init_worker(feature_ids: list[str], ratio_raw: RatioRawData, bin_range_method: str) -> None:
+def init_worker(
+    feature_ids: list[str],
+    ratio_raw: RatioRawData,
+    bin_range_method: str,
+    bin_width_rule: str = DEFAULT_BIN_WIDTH_RULE,
+) -> None:
     """`ProcessPoolExecutor` initializer (also called directly, once, for
     the sequential `n_processes<=1` path): stash this run's read-only
     inputs in process-global state once per worker process."""
     global _STATE
     _STATE = _WorkerState(
-        feature_ids=feature_ids, ratio_raw=ratio_raw, bin_range_method=bin_range_method
+        feature_ids=feature_ids,
+        ratio_raw=ratio_raw,
+        bin_range_method=bin_range_method,
+        bin_width_rule=bin_width_rule,
     )
 
 
@@ -80,7 +91,12 @@ def compute_one(index: int) -> Distribution2D:
     assert state is not None, "init_worker must run before compute_one"
     num_expr, den_expr, numerator, denominator = state.ratio_raw[state.feature_ids[index]]
     return compute_distribution_2d(
-        numerator, denominator, num_expr, den_expr, bin_range_method=state.bin_range_method
+        numerator,
+        denominator,
+        num_expr,
+        den_expr,
+        bin_range_method=state.bin_range_method,
+        bin_width_rule=state.bin_width_rule,
     )
 
 
@@ -143,11 +159,13 @@ class Distribution2DStep:
         n_processes: int = 1,
         pool: WorkerPool | None = None,
         bin_range_method: str | None = None,
+        bin_width_rule: str | None = None,
     ):
         self.n_processes = n_processes
         # Held on the step, not only passed to the workers, because is_done()
         # needs it to build the stamp it compares against.
         self.bin_range_method = bin_range_method or DEFAULT_BIN_RANGE_METHOD
+        self.bin_width_rule = bin_width_rule or DEFAULT_BIN_WIDTH_RULE
         # a pool shared with the other distribution step, when the pipeline
         # runner built one -- worker startup is then paid once per pipeline
         # call rather than once per step
@@ -155,7 +173,9 @@ class Distribution2DStep:
 
     def _binning(self) -> BinningIdentity:
         return BinningIdentity(
-            n_bins=DEFAULT_N_BINS, bin_range=get_bin_range_spec(self.bin_range_method)
+            n_bins=DEFAULT_N_BINS,
+            bin_range=get_bin_range_spec(self.bin_range_method),
+            bin_width_rule=get_bin_width_rule(self.bin_width_rule),
         )
 
     def is_done(self, store: ResultsStore, sample_id: str, registry: Registry) -> bool:
@@ -242,5 +262,5 @@ class Distribution2DStep:
             n_processes=self.n_processes,
             pool=self.pool,
             initializer=init_worker,
-            initargs=(feature_ids, ratio_raw, self.bin_range_method),
+            initargs=(feature_ids, ratio_raw, self.bin_range_method, self.bin_width_rule),
         )

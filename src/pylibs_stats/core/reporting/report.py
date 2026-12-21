@@ -15,9 +15,16 @@ import numpy as np
 from pydantic import BaseModel
 
 from pylibs_stats.core.exceptions import ReportError
+from pylibs_stats.core.features.expression import split_ratio
 from pylibs_stats.core.features.peak_table import PeakEntry
 from pylibs_stats.core.pipeline.distributions import Distribution1D, Distribution2D
-from pylibs_stats.core.reporting.figures import SpectrumPanelData, plot_feature_diagnostics
+from pylibs_stats.core.reporting.figures import (
+    FEATURE_VALUE_LABEL,
+    INTENSITY_LABEL,
+    RATIO_LABEL,
+    SpectrumPanelData,
+    plot_feature_diagnostics,
+)
 from pylibs_stats.core.reporting.pdf import (
     DiagnosticsPage,
     build_pdf_report,
@@ -86,6 +93,20 @@ def _params_table(
     return table
 
 
+def feature_value_label(expression: str, is_bare_peak: bool) -> str:
+    """What a feature's values are, for its value axes: a bare peak's net
+    intensity (arbitrary units -- nothing normalizes it), a ratio's unitless
+    intensity ratio, or the neutral "Feature value" for any other composite
+    (a log/exp transform, a sum). A ratio is what `split_ratio` calls one,
+    the same test that decides whether a feature gets a joint-density
+    panel, so the label and panel (B) always agree."""
+    if is_bare_peak:
+        return INTENSITY_LABEL
+    if split_ratio(expression) is not None:
+        return RATIO_LABEL
+    return FEATURE_VALUE_LABEL
+
+
 def generate_feature_maps(
     sample_id: str,
     sample_name: str,
@@ -103,6 +124,7 @@ def generate_feature_maps(
     get_distribution_2d: Callable[[str], Distribution2D | None] | None = None,
     save_pdf: bool = False,
     mask: np.ndarray | None = None,
+    value_labels: dict[str, str] | None = None,
 ) -> FeatureMapsResult:
     """Save one combined diagnostics PNG per feature id to
     `<reports_dir>/img/features/<sample_id>/<feature_id>.png`: (A) a feature
@@ -134,7 +156,11 @@ def generate_feature_maps(
     by `SpectrumStatsStep`) -- this function itself never opens the raw
     file. `mask` (likewise cached, see `ResultsStore.get_mask_array`) marks
     which frame cells were actually scanned, for a sample that doesn't fill
-    its frame; without one the scan is assumed to fill it."""
+    its frame; without one the scan is assumed to fill it.
+
+    `value_labels` maps a feature id to its value-axis label (see
+    `feature_value_label`); a feature missing from it gets the intensity
+    label."""
     if "HeightPixels" not in params or "WidthPixels" not in params:
         raise ReportError(
             f"Sample {sample_id!r} has no HeightPixels/WidthPixels in its raw file's "
@@ -169,6 +195,7 @@ def generate_feature_maps(
                 peak_entry.peak,
             )
 
+        value_label = (value_labels or {}).get(feature_id, INTENSITY_LABEL)
         dist_stats = get_distribution_1d(feature_id) if get_distribution_1d else None
         joint_dist = get_distribution_2d(feature_id) if get_distribution_2d else None
 
@@ -180,6 +207,7 @@ def generate_feature_maps(
             spectrum=spectrum,
             joint_dist=joint_dist,
             dist_stats=dist_stats,
+            value_label=value_label,
             bottom=0.52,  # matches pdf._diagnostics_page's own panel geometry exactly --
             # figsize defaults to A4_SIZE too, so the standalone PNG comes out
             # the same shape/size as the PDF page's own panels
@@ -197,7 +225,14 @@ def generate_feature_maps(
         if save_pdf:
             pdf_pages.append(
                 DiagnosticsPage(
-                    title, grid, width_img, height_img, spectrum, joint_dist, dist_stats
+                    title,
+                    grid,
+                    width_img,
+                    height_img,
+                    spectrum,
+                    joint_dist,
+                    dist_stats,
+                    value_label,
                 )
             )
 

@@ -56,11 +56,15 @@ from pylibs_stats.core.logging import set_debug_logging as _set_debug_logging
 from pylibs_stats.core.pipeline import stamps
 from pylibs_stats.core.pipeline.bin_range import (
     BIN_RANGE_METHODS,
+    BIN_WIDTH_RULES,
     DEFAULT_BIN_RANGE_METHOD,
+    DEFAULT_BIN_WIDTH_RULE,
     DEFAULT_N_BINS,
     BinningIdentity,
     bin_range_hash,
+    bin_width_rule_hash,
     get_bin_range_spec,
+    get_bin_width_rule,
 )
 from pylibs_stats.core.pipeline.bootstrap.csv_export import (
     export_bootstrap_csv as _export_bootstrap_csv,
@@ -128,6 +132,7 @@ from pylibs_stats.core.reporting.regression_report import build_regression_repor
 from pylibs_stats.core.reporting.report import (
     FeatureMapsResult,
     SpectrumStatsData,
+    feature_value_label,
     generate_feature_maps,
 )
 
@@ -367,6 +372,22 @@ def _binning_attrs(attrs: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+_DEFAULT_WIDTH_RULE_VERSION = BIN_WIDTH_RULES[DEFAULT_BIN_WIDTH_RULE].version
+
+
+def _width_rule_attrs(attrs: Mapping[str, Any]) -> dict[str, Any]:
+    """The stored bin width rule, for `Distribution1D` and `Distribution2D`.
+    Absent before 1.3.0, which binned with `equal` and
+    nothing else -- so unlike `_binning_attrs`' fields this one is known
+    rather than a guess, and reads back as `equal`."""
+    return {
+        "bin_width_rule": str(cast(str, attrs.get("bin_width_rule", DEFAULT_BIN_WIDTH_RULE))),
+        "bin_width_rule_version": int(
+            cast(int, attrs.get("bin_width_rule_version", _DEFAULT_WIDTH_RULE_VERSION))
+        ),
+    }
+
+
 def _read_metric_attrs(attrs: Mapping[str, Any], kind: str) -> MetricValues:
     """Every stored metric of one kind, read by its CURRENT name.
 
@@ -430,6 +451,7 @@ def _applied_regression_from_arrays(
         zero_count=int(cast(int, attrs["zero_count"])),
         fitted_params=fitted_params,
         **_binning_attrs(attrs),
+        **_width_rule_attrs(attrs),
     )
     return AppliedRegression(
         sample_id=sample_id,
@@ -579,11 +601,36 @@ def list_bin_range_methods() -> list[BinRangeMethodInfo]:
     ]
 
 
+class BinWidthRuleInfo(BaseModel):
+    """One registered bin width rule, for display."""
+
+    name: str
+    version: int
+    description: str
+    hash: str
+    is_default: bool
+
+
+def list_bin_width_rules() -> list[BinWidthRuleInfo]:
+    """Every registered bin width rule: how a bin range is cut into bins."""
+    return [
+        BinWidthRuleInfo(
+            name=rule.name,
+            version=rule.version,
+            description=rule.description,
+            hash=bin_width_rule_hash(rule),
+            is_default=rule.name == DEFAULT_BIN_WIDTH_RULE,
+        )
+        for rule in BIN_WIDTH_RULES.values()
+    ]
+
+
 def compute_distribution(
     values: np.ndarray,
     *,
     n_bins: int = DEFAULT_N_BINS,
     bin_range_method: str = DEFAULT_BIN_RANGE_METHOD,
+    bin_width_rule: str = DEFAULT_BIN_WIDTH_RULE,
     numerator: np.ndarray | None = None,
     denominator: np.ndarray | None = None,
 ) -> MetricValues:
@@ -604,7 +651,7 @@ def compute_distribution(
             "Pass both numerator and denominator for the 2D metrics, or neither."
         )
     distribution_1d = _compute_distribution_1d(
-        values, n_bins=n_bins, bin_range_method=bin_range_method
+        values, n_bins=n_bins, bin_range_method=bin_range_method, bin_width_rule=bin_width_rule
     )
     distribution_2d = None
     if numerator is not None and denominator is not None:
@@ -977,6 +1024,7 @@ def run_pipeline(
     batchsize: int | None = None,
     n_processes: int = 1,
     bin_range_method: str | None = None,
+    bin_width_rule: str | None = None,
 ) -> PipelineResult:
     """Run every pipeline step (feature computation, spectrum statistics) for
     `sample_id`, streaming through its reader in batches, and write results
@@ -992,12 +1040,18 @@ def run_pipeline(
     computation itself stays sequential (one streaming pass over the raw
     reader) -- for scaling across *samples* instead, see
     `run_pipeline_batch`, which deliberately does not nest with this
-    parameter (see its own docstring)."""
+    parameter (see its own docstring).
+
+    `bin_range_method` and `bin_width_rule` choose the 1D histogram's
+    binning (`list_bin_range_methods`/`list_bin_width_rules`); changing
+    either reprocesses just the distributions on the next run. `quantized`
+    removes the comb that integer-count features show under `equal` bins."""
     project_root = resolve_project_root(project_name, project_root)
     # Validated here, before the project is even opened: an unknown method
     # should fail instantly with the registered names, not after a sample
     # has been streamed.
     get_bin_range_spec(bin_range_method or DEFAULT_BIN_RANGE_METHOD)
+    get_bin_width_rule(bin_width_rule or DEFAULT_BIN_WIDTH_RULE)
     return _run_pipeline(
         project_root=project_root,
         sample_id=sample_id,
@@ -1005,6 +1059,7 @@ def run_pipeline(
         batchsize=batchsize,
         n_processes=n_processes,
         bin_range_method=bin_range_method,
+        bin_width_rule=bin_width_rule,
     )
 
 
@@ -1018,6 +1073,7 @@ def run_pipeline_batch(
     worker_index: int = 0,
     n_workers: int = 1,
     bin_range_method: str | None = None,
+    bin_width_rule: str | None = None,
 ) -> PipelineBatchResult:
     """Run `run_pipeline` for every sample in `sample_ids` (default: every
     sample registered with `project_name`, default root
@@ -1038,6 +1094,7 @@ def run_pipeline_batch(
     parallelism deliberately don't nest."""
     project_root = resolve_project_root(project_name, project_root)
     get_bin_range_spec(bin_range_method or DEFAULT_BIN_RANGE_METHOD)
+    get_bin_width_rule(bin_width_rule or DEFAULT_BIN_WIDTH_RULE)
     return _run_pipeline_batch(
         project_root=project_root,
         sample_ids=sample_ids,
@@ -1047,6 +1104,7 @@ def run_pipeline_batch(
         worker_index=worker_index,
         n_workers=n_workers,
         bin_range_method=bin_range_method,
+        bin_width_rule=bin_width_rule,
     )
 
 
@@ -1148,6 +1206,7 @@ def get_distribution_1d(
         zero_count=int(cast(int, attrs["zero_count"])),
         fitted_params=fitted_params,
         **_binning_attrs(attrs),
+        **_width_rule_attrs(attrs),
     )
 
 
@@ -1193,6 +1252,7 @@ def get_distribution_2d(
         display_bin_edges_num=cast(np.ndarray, display_bin_edges_num_array[:]),
         display_bin_edges_den=cast(np.ndarray, display_bin_edges_den_array[:]),
         **_binning_attrs(attrs),
+        **_width_rule_attrs(attrs),
         numerator_bounds=(
             float(cast(float, attrs["numerator_bound_min"])),
             float(cast(float, attrs["numerator_bound_max"])),
@@ -2192,6 +2252,13 @@ def generate_feature_report(
         get_distribution_2d=_get_distribution_2d,
         save_pdf=save_pdf,
         mask=store.get_mask_array(sample_id),
+        value_labels={
+            fid: feature_value_label(
+                project.registry.features[fid].expression, peak_entries.get(fid) is not None
+            )
+            for fid in feature_ids
+            if fid in project.registry.features
+        },
     )
     logger.info(
         "Feature report finished for project %r, sample %r: %d feature(s)",
@@ -2270,6 +2337,9 @@ def project_hashes(project_name: str, project_root: Path | None = None) -> Proje
             config.base_seed,
             config.shuffle,
             config.bin_range_method,
+            # only when not the default, so every existing project's
+            # registry hash is unchanged by the field's arrival
+            *([config.bin_width_rule] if config.bin_width_rule != DEFAULT_BIN_WIDTH_RULE else []),
         ]
         for bootstrap_id, config in sorted(registry.bootstrap_configs.items())
     }
@@ -2396,6 +2466,7 @@ def add_bootstrap_config(
     shuffle: bool = False,
     project_root: Path | None = None,
     bin_range_method: str = DEFAULT_BIN_RANGE_METHOD,
+    bin_width_rule: str = DEFAULT_BIN_WIDTH_RULE,
 ) -> BootstrapConfig:
     """Get the bootstrap config for (method, npix-or-pct, base_seed, shuffle)
     on project `project_name` (default root `./projects/<project_name>`),
@@ -2419,8 +2490,9 @@ def add_bootstrap_config(
     project_root = resolve_project_root(project_name, project_root)
     project = Project.load(project_root)
     get_bin_range_spec(bin_range_method)
+    get_bin_width_rule(bin_width_rule)
     return project.add_bootstrap_config(
-        method, npix, pct, n_iterations, base_seed, shuffle, bin_range_method
+        method, npix, pct, n_iterations, base_seed, shuffle, bin_range_method, bin_width_rule
     )
 
 

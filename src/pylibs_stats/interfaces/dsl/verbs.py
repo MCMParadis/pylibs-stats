@@ -12,6 +12,7 @@ from pylibs_stats.core.api import (
     AppliedRegression,
     AppliedRegressionsResult,
     BinRangeMethodInfo,
+    BinWidthRuleInfo,
     BootstrapConfig,
     BootstrapProgress,
     BootstrapResults,
@@ -37,6 +38,7 @@ from pylibs_stats.core.api import (
 )
 from pylibs_stats.core.pipeline.bin_range import (
     DEFAULT_BIN_RANGE_METHOD,
+    DEFAULT_BIN_WIDTH_RULE,
     DEFAULT_N_BINS,
 )
 from pylibs_stats.core.pipeline.metrics import MetricValues
@@ -296,6 +298,7 @@ def RUNPIPELINE(
     batchsize: int | None = None,
     n_processes: int = 1,
     bin_range_method: str | None = None,
+    bin_width_rule: str | None = None,
 ) -> PipelineResult:
     """Run every pipeline step (feature computation, spectrum statistics) for
     `sample_id`, streaming through its reader in batches, and write results
@@ -313,6 +316,7 @@ def RUNPIPELINE(
         batchsize=batchsize,
         n_processes=n_processes,
         bin_range_method=bin_range_method,
+        bin_width_rule=bin_width_rule,
     )
 
 
@@ -326,6 +330,7 @@ def RUNPIPELINEBATCH(
     worker_index: int = 0,
     n_workers: int = 1,
     bin_range_method: str | None = None,
+    bin_width_rule: str | None = None,
 ) -> PipelineBatchResult:
     """Run RUNPIPELINE for every sample in `sample_ids` (default: every
     registered sample) -- the across-sample counterpart to RUNPIPELINE, for
@@ -345,6 +350,7 @@ def RUNPIPELINEBATCH(
         worker_index=worker_index,
         n_workers=n_workers,
         bin_range_method=bin_range_method,
+        bin_width_rule=bin_width_rule,
     )
 
 
@@ -658,10 +664,18 @@ def LISTBINRANGEMETHODS() -> list[BinRangeMethodInfo]:
     return api.list_bin_range_methods()
 
 
+def LISTBINWIDTHRULES() -> list[BinWidthRuleInfo]:
+    """Every registered histogram bin-width rule: how a bin range is cut
+    into bins. 'quantized' removes the comb integer-count features show
+    under the default 'equal' bins."""
+    return api.list_bin_width_rules()
+
+
 def COMPUTEDISTRIBUTION(
     values: np.ndarray,
     n_bins: int = DEFAULT_N_BINS,
     bin_range_method: str = DEFAULT_BIN_RANGE_METHOD,
+    bin_width_rule: str = DEFAULT_BIN_WIDTH_RULE,
     numerator: np.ndarray | None = None,
     denominator: np.ndarray | None = None,
 ) -> MetricValues:
@@ -671,6 +685,7 @@ def COMPUTEDISTRIBUTION(
         values,
         n_bins=n_bins,
         bin_range_method=bin_range_method,
+        bin_width_rule=bin_width_rule,
         numerator=numerator,
         denominator=denominator,
     )
@@ -686,9 +701,10 @@ def ADDBOOTSTRAPCONFIG(
     shuffle: bool = False,
     project_root: str | Path | None = None,
     bin_range_method: str = DEFAULT_BIN_RANGE_METHOD,
+    bin_width_rule: str = DEFAULT_BIN_WIDTH_RULE,
 ) -> BootstrapConfig:
     """Get the bootstrap config for (method, npix-or-pct, base_seed, shuffle,
-    bin_range_method)
+    bin_range_method, bin_width_rule)
     on `project_name`, registering it if it isn't yet. The config's id (e.g.
     'bootstrap001') is auto-assigned; re-registering the same identity with a
     larger `n_iterations` extends it in place. Exactly one of `npix`/`pct`
@@ -703,6 +719,7 @@ def ADDBOOTSTRAPCONFIG(
         shuffle=shuffle,
         project_root=Path(project_root) if project_root is not None else None,
         bin_range_method=bin_range_method,
+        bin_width_rule=bin_width_rule,
     )
 
 
@@ -937,6 +954,7 @@ VERBS = {
     "GENERATEFEATUREREPORT": GENERATEFEATUREREPORT,
     "ADDBOOTSTRAPCONFIG": ADDBOOTSTRAPCONFIG,
     "LISTBINRANGEMETHODS": LISTBINRANGEMETHODS,
+    "LISTBINWIDTHRULES": LISTBINWIDTHRULES,
     "COMPUTEDISTRIBUTION": COMPUTEDISTRIBUTION,
     "EXTENDBOOTSTRAPCONFIG": EXTENDBOOTSTRAPCONFIG,
     "LISTBOOTSTRAPCONFIGS": LISTBOOTSTRAPCONFIGS,

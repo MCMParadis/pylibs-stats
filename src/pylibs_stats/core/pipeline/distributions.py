@@ -19,6 +19,7 @@ recompute from raw values.
 import math
 import warnings
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 from scipy.optimize import curve_fit
@@ -28,10 +29,13 @@ from pylibs_stats.core.logging import get_logger
 from pylibs_stats.core.pipeline import metrics
 from pylibs_stats.core.pipeline.bin_range import (
     DEFAULT_BIN_RANGE_METHOD,
+    DEFAULT_BIN_WIDTH_RULE,
     DEFAULT_N_BINS,
     BinRangeSpec,
+    BinWidthRule,
     bin_range_hash,
     get_bin_range_spec,
+    get_bin_width_rule,
     resolve_bin_range,
 )
 from pylibs_stats.core.pipeline.metrics import MetricContext1D, MetricContext2D, MetricValues
@@ -44,13 +48,17 @@ def gaussian(x: np.ndarray, amplitude: float, mu: float, sigma: float) -> np.nda
 
 
 def joint_histogram(
-    x1: np.ndarray, x2: np.ndarray, n_bins: int = 150
+    x1: np.ndarray,
+    x2: np.ndarray,
+    n_bins: int = 150,
+    bins: list[Any] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """2D histogram of `x1` against `x2` (dropping any pair where either
     side is NaN/inf), shape (n_bins, n_bins). Returns (counts, bin_edges_x1,
-    bin_edges_x2)."""
+    bin_edges_x2). `bins`, when given, replaces `n_bins` with one entry per
+    side -- an edge array, or a bin count over that side's own min..max."""
     finite = np.isfinite(x1) & np.isfinite(x2)
-    return np.histogram2d(x1[finite], x2[finite], bins=n_bins)
+    return np.histogram2d(x1[finite], x2[finite], bins=n_bins if bins is None else bins)
 
 
 def _resolve_bin_range_spec(bin_range_method: str | None, window: str | None) -> BinRangeSpec:
@@ -68,7 +76,7 @@ def _resolve_bin_range_spec(bin_range_method: str | None, window: str | None) ->
                 f"and {window!r})."
             )
         warnings.warn(
-            f"window={window!r} is deprecated and will be removed in 1.3.0; "
+            f"window={window!r} is deprecated and will be removed in 1.4.0; "
             f"use bin_range_method={get_bin_range_spec(window).name!r}.",
             DeprecationWarning,
             stacklevel=3,
@@ -103,7 +111,11 @@ class Distribution1D:
     bin_range_method: str | None = None
     bin_range_version: int | None = None
     bin_range_hash: str | None = None
+    # The REQUESTED bin count. Under the `quantized` width rule the histogram
+    # can hold fewer bins (or one more), so `counts.size` is the actual one.
     n_bins: int | None = None
+    bin_width_rule: str | None = None
+    bin_width_rule_version: int | None = None
 
     @property
     def mean(self) -> float:
@@ -191,11 +203,14 @@ class Distribution2D:
     denominator_bounds: tuple[float, float]  # ditto, for the denominator
     # The display window's method; the joint histogram itself is binned over
     # the full min..max range and is deliberately not affected, which is what
-    # keeps every METRIC_NAMES_2D metric range-independent.
+    # keeps every METRIC_NAMES_2D metric range-independent. The width rule,
+    # by contrast, does cut the joint histogram (see compute_distribution_2d).
     bin_range_method: str | None = None
     bin_range_version: int | None = None
     bin_range_hash: str | None = None
     n_bins: int | None = None
+    bin_width_rule: str | None = None
+    bin_width_rule_version: int | None = None
 
     @property
     def gini(self) -> float:
@@ -226,6 +241,7 @@ def compute_distribution_1d(
     fit_gaussian: bool = True,
     bin_range_method: str | None = None,
     window: str | None = None,
+    bin_width_rule: str | None = None,
 ) -> Distribution1D:
     """Histogram + every `METRIC_NAMES_1D` metric for `values`, dropping any
     NaN/inf first (e.g. from an out-of-range peak in a composite
@@ -233,7 +249,7 @@ def compute_distribution_1d(
 
     `bin_range_method` names a method registered in `pipeline.bin_range`
     (default `skewness_adaptive`); `window="skew"|"full"` is 1.1.0's
-    spelling of the same choice, deprecated and removed in 1.3.0. The two
+    spelling of the same choice, deprecated and removed in 1.4.0. The two
     that have always existed:
 
     * `skewness_adaptive` (default) -- the robust fence described below,
@@ -265,6 +281,17 @@ def compute_distribution_1d(
     what panels (A)/(C) of the report plot) follow the windowed histogram
     instead.
 
+    `bin_width_rule` names how the range is cut (`pipeline.bin_range.
+    BIN_WIDTH_RULES`). `equal` (default) is the `n_bins` equal bins above.
+    `quantized` is for values on a lattice, such as a difference of raw
+    integer counts: there a width of `range / n_bins` that is not a whole
+    number of steps gives some bins one level and others two, a regular
+    comb. It rounds the width up to a multiple of the step and puts the
+    edges halfway between levels, so the histogram holds at most `n_bins`
+    bins (one more in the edge case the rule's docstring names). Values not
+    on a lattice get `equal`'s bins exactly. Metrics computed from raw values
+    are the same under either rule.
+
     `fit_gaussian=False` skips the `curve_fit` call entirely (leaving
     `fitted_params` as None) -- set by bootstrap iterations, which never
     read `fitted_params`/`fitted_gaussian()` (only report figures do) and
@@ -289,7 +316,19 @@ def compute_distribution_1d(
     spec = _resolve_bin_range_spec(bin_range_method, window)
     vmin, vmax = resolve_bin_range(finite, spec)
     windowed = finite[(finite >= vmin) & (finite <= vmax)]
-    counts, bin_edges = np.histogram(windowed, bins=n_bins, range=(vmin, vmax))
+    width_rule = get_bin_width_rule(bin_width_rule or DEFAULT_BIN_WIDTH_RULE)
+    edges = width_rule.edges(finite, vmin, vmax, n_bins)
+    if edges is None:
+        counts, bin_edges = np.histogram(windowed, bins=n_bins, range=(vmin, vmax))
+    else:
+        # The edges reach past [vmin, vmax]: by half a level at the bottom,
+        # and the last bin, being a whole number of levels wide, can reach
+        # further at the top. Every value inside the outermost edges is
+        # counted, so the last bin is as complete as the others -- dropping
+        # the levels past vmax would leave it partly filled, a dip at the
+        # edge of exactly the kind this rule removes. Values beyond the
+        # edges are still dropped, not clipped.
+        counts, bin_edges = np.histogram(finite, bins=edges)
     bin_centers = (bin_edges[:-1] + bin_edges[1:]) / 2
     mode = metrics.mode(counts, bin_centers, fallback=mean)
 
@@ -313,7 +352,12 @@ def compute_distribution_1d(
     if fit_gaussian and std > 0 and finite.size and vmax > vmin:
         try:
             peak_idx = int(np.argmax(counts))
-            p0 = [float(counts[peak_idx]), float(bin_centers[peak_idx]), float(np.std(windowed))]
+            # Clipped into the bounds below. A no-op whenever the start was
+            # already feasible -- so `equal` bins fit exactly as before --
+            # and otherwise the difference between fitting and curve_fit
+            # raising ValueError on an infeasible start.
+            sigma0 = float(np.clip(np.std(windowed), 1e-9, vmax - vmin))
+            p0 = [float(counts[peak_idx]), float(bin_centers[peak_idx]), sigma0]
             fit_bounds = ([0.0, vmin, 1e-9], [np.inf, vmax, vmax - vmin])
             with warnings.catch_warnings(record=True) as caught:
                 warnings.simplefilter("always")
@@ -323,8 +367,8 @@ def compute_distribution_1d(
             for warning in caught:
                 logger.debug("Gaussian fit warning: %s", warning.message)
             fitted_params = (float(params[0]), float(params[1]), float(params[2]))
-        except RuntimeError:
-            logger.debug("Gaussian fit did not converge -- skipping fitted curve")
+        except (RuntimeError, ValueError) as error:
+            logger.debug("Gaussian fit failed (%s) -- skipping fitted curve", error)
 
     return Distribution1D(
         counts=counts,
@@ -336,6 +380,8 @@ def compute_distribution_1d(
         bin_range_version=spec.version,
         bin_range_hash=bin_range_hash(spec),
         n_bins=n_bins,
+        bin_width_rule=width_rule.name,
+        bin_width_rule_version=width_rule.version,
     )
 
 
@@ -347,6 +393,7 @@ def compute_distribution_2d(
     n_bins: int = DEFAULT_N_BINS,
     display_bins: int = DEFAULT_N_BINS,
     bin_range_method: str | None = None,
+    bin_width_rule: str | None = None,
 ) -> Distribution2D:
     """Joint histogram + every `METRIC_NAMES_2D` metric for a ratio
     feature's numerator and denominator raw values (see
@@ -357,15 +404,51 @@ def compute_distribution_2d(
     mean+/-n_sig*std window. The joint histogram itself is deliberately NOT
     affected: it spans the full min..max range whatever the method, left that
     way on purpose when the registry landed in 1.2.0, so every
-    `METRIC_NAMES_2D` metric is range-independent."""
-    counts, bin_edges_num, bin_edges_den = joint_histogram(numerator, denominator, n_bins)
-    flat_counts = counts.flatten()
-    nonzero_counts = flat_counts[flat_counts > 0]
+    `METRIC_NAMES_2D` metric is range-independent.
 
+    `bin_width_rule="quantized"` cuts each side that lies on a lattice
+    (raw integer counts, +1-shifted) at a whole number of steps, edges
+    halfway between levels, but keeps exactly `n_bins` bins per side --
+    Pearson-CR and d-KL compare the two marginals bin by bin, so the bins
+    have to line up as they do under `equal`, bin 0 at each side's minimum.
+    A side needing fewer bins is padded with empty ones after its data; in
+    the one case it needs `n_bins + 1`, its top level falls past the last
+    edge and is left out (logged at DEBUG). A side not on a lattice keeps
+    `equal`'s bins. Panel (B)'s display histogram has no bins to line up,
+    so it takes the 1D histogram's variable-count bins over each fence
+    instead, counting every scan inside the outermost edges."""
     finite_num = numerator[np.isfinite(numerator)]
     finite_den = denominator[np.isfinite(denominator)]
-    counts_num, _ = np.histogram(finite_num, bins=n_bins)
-    counts_den, _ = np.histogram(finite_den, bins=n_bins)
+    width_rule = get_bin_width_rule(bin_width_rule or DEFAULT_BIN_WIDTH_RULE)
+    edges_num = _fixed_count_edges(width_rule, finite_num, n_bins)
+    edges_den = _fixed_count_edges(width_rule, finite_den, n_bins)
+
+    if edges_num is None and edges_den is None:
+        counts, bin_edges_num, bin_edges_den = joint_histogram(numerator, denominator, n_bins)
+        counts_num, _ = np.histogram(finite_num, bins=n_bins)
+        counts_den, _ = np.histogram(finite_den, bins=n_bins)
+    else:
+        bins_num: Any = n_bins if edges_num is None else edges_num
+        bins_den: Any = n_bins if edges_den is None else edges_den
+        counts, bin_edges_num, bin_edges_den = joint_histogram(
+            numerator, denominator, bins=[bins_num, bins_den]
+        )
+        counts_num, _ = np.histogram(finite_num, bins=bins_num)
+        counts_den, _ = np.histogram(finite_den, bins=bins_den)
+        for side, finite, edges in (
+            ("numerator", finite_num, edges_num),
+            ("denominator", finite_den, edges_den),
+        ):
+            if edges is not None and (dropped := int(np.sum(finite > edges[-1]))):
+                logger.debug(
+                    "%s %s: %d scan(s) past the last of %d quantized bins left out",
+                    side,
+                    numerator_expression if side == "numerator" else denominator_expression,
+                    dropped,
+                    n_bins,
+                )
+    flat_counts = counts.flatten()
+    nonzero_counts = flat_counts[flat_counts > 0]
 
     mean_num, std_num = metrics.mean(finite_num), metrics.std(finite_num)
     mean_den, std_den = metrics.mean(finite_den), metrics.std(finite_den)
@@ -386,6 +469,22 @@ def compute_distribution_2d(
     num_bound_min, num_bound_max = resolve_bin_range(finite_num, spec)
     den_bound_min, den_bound_max = resolve_bin_range(finite_den, spec)
 
+    display_edges_num = width_rule.edges(finite_num, num_bound_min, num_bound_max, display_bins)
+    display_edges_den = width_rule.edges(finite_den, den_bound_min, den_bound_max, display_bins)
+    # The display window: the fence, widened to the outermost quantized
+    # edges where there are some -- every scan inside them counts, as in 1D.
+    # The stored `numerator_bounds`/`denominator_bounds` stay the fence.
+    num_lo, num_hi = (
+        (num_bound_min, num_bound_max)
+        if display_edges_num is None
+        else (float(display_edges_num[0]), float(display_edges_num[-1]))
+    )
+    den_lo, den_hi = (
+        (den_bound_min, den_bound_max)
+        if display_edges_den is None
+        else (float(display_edges_den[0]), float(display_edges_den[-1]))
+    )
+
     # Keep a scan only if BOTH sides are finite and within their own
     # skew-adjusted fence -- dropped, not clipped, so a handful of extreme
     # outliers don't pile up in (and distort) the windowed histogram's edge
@@ -393,18 +492,25 @@ def compute_distribution_2d(
     within_window = (
         np.isfinite(numerator)
         & np.isfinite(denominator)
-        & (numerator >= num_bound_min)
-        & (numerator <= num_bound_max)
-        & (denominator >= den_bound_min)
-        & (denominator <= den_bound_max)
+        & (numerator >= num_lo)
+        & (numerator <= num_hi)
+        & (denominator >= den_lo)
+        & (denominator <= den_hi)
     )
     windowed_num = numerator[within_window]
     windowed_den = denominator[within_window]
     display_counts, display_bin_edges_num, display_bin_edges_den = np.histogram2d(
         windowed_num,
         windowed_den,
-        bins=display_bins,
-        range=[[num_bound_min, num_bound_max], [den_bound_min, den_bound_max]],
+        bins=(
+            display_bins
+            if display_edges_num is None and display_edges_den is None
+            else [
+                display_bins if display_edges_num is None else display_edges_num,
+                display_bins if display_edges_den is None else display_edges_den,
+            ]
+        ),
+        range=[[num_lo, num_hi], [den_lo, den_hi]],
     )
 
     return Distribution2D(
@@ -424,4 +530,13 @@ def compute_distribution_2d(
         bin_range_version=spec.version,
         bin_range_hash=bin_range_hash(spec),
         n_bins=n_bins,
+        bin_width_rule=width_rule.name,
+        bin_width_rule_version=width_rule.version,
     )
+
+
+def _fixed_count_edges(rule: BinWidthRule, finite: np.ndarray, n_bins: int) -> np.ndarray | None:
+    """One 2D side's exactly-`n_bins` edges over its own min..max, or None."""
+    if finite.size == 0:
+        return None
+    return rule.fixed_count_edges(finite, float(finite.min()), float(finite.max()), n_bins)

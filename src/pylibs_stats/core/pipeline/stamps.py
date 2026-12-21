@@ -31,6 +31,8 @@ from pylibs_stats.core.logging import get_logger
 from pylibs_stats.core.pipeline import metrics as metrics_module
 from pylibs_stats.core.pipeline.bin_range import (
     BIN_RANGE_METHODS,
+    BIN_WIDTH_RULES,
+    DEFAULT_BIN_WIDTH_RULE,
     DEFAULT_N_BINS,
     BinningIdentity,
     bin_range_hash,
@@ -64,6 +66,10 @@ class DistributionStamp:
     bin_range_hash: str
     n_bins: int
     legacy: bool  # synthesized for a pre-1.2.0 result rather than read
+    # Added in 1.3.0 without a STAMP_VERSION bump: absent means `equal`, which
+    # is what every earlier result was binned with, so it reads back as such.
+    bin_width_rule: str = DEFAULT_BIN_WIDTH_RULE
+    bin_width_rule_version: int = BIN_WIDTH_RULES[DEFAULT_BIN_WIDTH_RULE].version
 
 
 def current_stamp(binning: BinningIdentity, kind: str) -> DistributionStamp:
@@ -77,6 +83,8 @@ def current_stamp(binning: BinningIdentity, kind: str) -> DistributionStamp:
         bin_range_hash=bin_range_hash(binning.bin_range),
         n_bins=binning.n_bins,
         legacy=False,
+        bin_width_rule=binning.bin_width_rule.name,
+        bin_width_rule_version=binning.bin_width_rule.version,
     )
 
 
@@ -91,6 +99,8 @@ def stamp_attributes(binning: BinningIdentity, kind: str) -> dict[str, Any]:
         "bin_range_version": stamp.bin_range_version,
         "bin_range_hash": stamp.bin_range_hash,
         "n_bins": stamp.n_bins,
+        "bin_width_rule": stamp.bin_width_rule,
+        "bin_width_rule_version": stamp.bin_width_rule_version,
     }
 
 
@@ -134,6 +144,15 @@ def read_stamp(attrs: Mapping[str, Any], kind: str) -> DistributionStamp:
         bin_range_hash=str(cast(str, attrs.get("bin_range_hash", ""))),
         n_bins=int(cast(int, attrs.get("n_bins", 0))),
         legacy=False,
+        bin_width_rule=str(cast(str, attrs.get("bin_width_rule", DEFAULT_BIN_WIDTH_RULE))),
+        bin_width_rule_version=int(
+            cast(
+                int,
+                attrs.get(
+                    "bin_width_rule_version", BIN_WIDTH_RULES[DEFAULT_BIN_WIDTH_RULE].version
+                ),
+            )
+        ),
     )
 
 
@@ -151,6 +170,14 @@ def stamp_differences(stored: DistributionStamp, expected: DistributionStamp) ->
         )
     if stored.n_bins != expected.n_bins:
         reasons.append(f"n_bins {stored.n_bins} -> {expected.n_bins}")
+    if (stored.bin_width_rule, stored.bin_width_rule_version) != (
+        expected.bin_width_rule,
+        expected.bin_width_rule_version,
+    ):
+        reasons.append(
+            f"bin width rule {stored.bin_width_rule} v{stored.bin_width_rule_version} -> "
+            f"{expected.bin_width_rule} v{expected.bin_width_rule_version}"
+        )
     for name, digest in expected.metric_hashes.items():
         stored_digest = stored.metric_hashes.get(name)
         if stored_digest is None:

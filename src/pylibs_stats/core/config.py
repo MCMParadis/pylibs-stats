@@ -88,3 +88,7 @@ class BootstrapConfig(BaseModel):
     # registry implicitly used, so an old config deserialises to the same
     # identity it had and keeps its existing run.
     bin_range_method: str = "skewness_adaptive"
+    # Also part of the identity, and for the same reason defaulted to what
+    # every earlier registry implicitly used ("equal", 1.2.0's binning), so
+    # an existing config keeps its id and its run.
+    bin_width_rule: str = "equal"

@@ -134,6 +134,9 @@ pylibs-stats project add-element-features demo B C Ca     # every peak the table
 
 # run the pipeline: feature extraction, spectrum stats, 1D/2D distribution stats
 pylibs-stats project run-pipeline demo sample001
+# features made of raw integer counts: bin on whole counts, which removes the
+# comb a fractional bin width draws (see `pylibs-stats bin-width-rules`)
+pylibs-stats project run-pipeline demo sample001 --bin-width-rule quantized
 
 # render (A) a feature map, (B) diagnostic spectra/joint-density plot, and
 # (C) a distribution histogram per feature, plus an optional PDF report

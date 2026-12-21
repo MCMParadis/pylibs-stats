@@ -17,7 +17,11 @@ from matplotlib.figure import Figure
 from matplotlib.transforms import Bbox
 
 from pylibs_stats.core.pipeline.distributions import Distribution1D, Distribution2D
-from pylibs_stats.core.reporting.figures import SpectrumPanelData, _draw_feature_diagnostics
+from pylibs_stats.core.reporting.figures import (
+    INTENSITY_LABEL,
+    SpectrumPanelData,
+    _draw_feature_diagnostics,
+)
 
 A4_SIZE = (8.27, 11.69)  # inches (210mm x 297mm)
 CAPTION_WIDTH = 70  # characters -- keeps captions within the page margins at fontsize 12
@@ -31,6 +35,7 @@ class DiagnosticsPage(NamedTuple):
     spectrum: SpectrumPanelData | None
     joint_dist: Distribution2D | None
     dist_stats: Distribution1D | None
+    value_label: str = INTENSITY_LABEL
 
 
 def _logo_path() -> Path:
@@ -202,6 +207,7 @@ def _diagnostics_page(
         page.dist_stats,
         top=0.90,
         bottom=0.52,
+        value_label=page.value_label,
     )
 
     panels = "(A) feature map"

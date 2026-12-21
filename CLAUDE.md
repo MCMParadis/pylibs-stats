@@ -272,7 +272,27 @@ src/pylibs_stats/
                             # `version`. medcouple() never builds its O(n^2) kernel: the kernel
                             # is monotone along both axes, so counting entries above a
                             # threshold is one searchsorted per row and the median comes from
-                            # bisecting that count (10^6 values in ~2 s)
+                            # bisecting that count (10^6 values in ~2 s).
+                            # BIN_WIDTH_RULES is the second axis: how the range is CUT. `equal`
+                            # (default) is n_bins equal bins; `quantized` (opt-in) detects the
+                            # lattice step q of values like integer count differences
+                            # (quantization_step: smallest repeated gap, accepted only if EVERY
+                            # value lies on min + k*q), rounds the width up to a multiple of q
+                            # and puts edges halfway between levels -- so no comb from bins
+                            # holding 1 vs 2 levels; continuous values fall back to `equal`.
+                            # The 2D marginals use `fixed_count_edges` instead: exactly n_bins
+                            # per side, because Pearson-CR and d-KL compare them bin by bin --
+                            # bin 0 at each side's min, empty padding AFTER the data, and a side
+                            # needing n_bins+1 truncates its top level rather than widening.
+                            # Panel B's display uses the variable-count `edges` (no padding band).
+                            # INVARIANT: `equal` is 1.2.0's binning bit for bit and is folded
+                            # into NO hash (metric_identity_hash adds a rule hash only for a
+                            # non-default rule, to every depends_on_bins metric, 1D and 2D);
+                            # the stamp records the rule, and a
+                            # stamp without one reads back as `equal`. So the rule's arrival
+                            # staled no existing result. A width rule returns explicit edges or
+                            # None ("np.histogram's own equal bins"); returning a linspace for
+                            # `equal` instead would not be bit-identical at the last ulp
       stamps.py            # the provenance block of a stored distribution (metric hashes and
                             # versions, the range method/version/hash, n_bins), written, read
                             # and compared in ONE place for both distribution steps, the
@@ -408,12 +428,16 @@ src/pylibs_stats/
                           # 1.2.0 adds `project hash` (api.project_hashes),
                           # `project relocate-samples` and the top-level
                           # `bin-range-methods`, plus `--bin-range-method` on run-pipeline,
-                          # run-pipeline-batch and add-bootstrap-config
+                          # run-pipeline-batch and add-bootstrap-config. `bin-width-rules`
+                          # and `--bin-width-rule` on the same three commands are the next
+                          # binning knob, opt-in
     dsl/
       verbs.py             # UPPERCASE verb functions (CREATEPROJECT, ADDFEATURE, ...), thin
                             # wrappers over core.api, collected in VERBS. One verb per api
                             # function, so 1.2.0's additions appear here too:
-                            # RELOCATESAMPLES, LISTBINRANGEMETHODS, COMPUTEDISTRIBUTION
+                            # RELOCATESAMPLES, LISTBINRANGEMETHODS, COMPUTEDISTRIBUTION;
+                            # LISTBINWIDTHRULES, and a `bin_width_rule` keyword wherever
+                            # `bin_range_method` already is
       runner.py             # run_script(): exec()s a script with VERBS pre-injected as globals
 ```
 
@@ -544,6 +568,13 @@ saved at. `imshow` letterboxes rather than stretches, so a replacement must keep
 2.402 aspect ratio to fill that box, and be at least 1240px wide to avoid being upscaled into
 it; anything wider is just downsampled back to 1240 and only grows the source file. Nothing in
 `pdf.py` reads the image's size, so a swap needs no code change.
+
+A feature's value axes (panel (A)'s colorbar, panel (C)'s x axis) say what its values ARE, chosen
+per feature by `report.feature_value_label`: `"Intensity / a.u."` for a bare peak (the net peak
+intensity in raw detector counts -- nothing in pylibs-stats normalizes a feature, so never
+"Normalized"), `"Intensity ratio"` (no unit) for a ratio feature (`split_ratio`, the same test that
+gives it a joint-density panel), and `"Feature value"` for any other composite (a log/exp
+transform, a sum). Panel (B)'s diagnostic spectra are raw intensities, `"Intensity / a.u."`.
 
 Panel (A)'s map axes read `x / mm`/`y / mm` when the raw file's params carry a physical extent --
 direct `WidthIMG`/`HeightIMG`, or derived as `Resolution` (mm per pixel) times the pixel count when
@@ -700,7 +731,7 @@ Re-running `compute_regressions` does **not** auto-invalidate a stale applied pr
 `distribution_2d`'s own precedent of not auto-invalidating downstream consumers. `generate_applied_regression_report`
 renders one page per applied (column, feature) pair -- a spatially-resolved map (A) and a 1D
 distribution (B) of the predicted property, reusing `figures.plot_feature_diagnostics` (with its
-`value_label` param overriding the default "Normalized intensity" axis/colorbar text so it correctly
+`value_label` param overriding the default "Intensity / a.u." axis/colorbar text so it correctly
 reads e.g. "Predicted c_B / wt%"), no diagnostic-spectra/joint-density panel since this is a derived
 scalar, not spectral data. Passes `show_expected_gaussian=False` -- the mean/std-implied curve isn't
 a meaningful reference for a derived, predicted-property distribution (the "Fitted" curve is already

@@ -2,7 +2,7 @@ from pathlib import Path
 
 from pylibs_stats.core.config import BootstrapConfig, FeatureConfig, ProjectConfig, SampleConfig
 from pylibs_stats.core.logging import configure_project_logging
-from pylibs_stats.core.pipeline.bin_range import DEFAULT_BIN_RANGE_METHOD
+from pylibs_stats.core.pipeline.bin_range import DEFAULT_BIN_RANGE_METHOD, DEFAULT_BIN_WIDTH_RULE
 from pylibs_stats.core.project.location import warn_if_network_filesystem
 from pylibs_stats.core.project.registry import Registry
 
@@ -54,9 +54,10 @@ class Project:
         base_seed: int = 0,
         shuffle: bool = False,
         bin_range_method: str = DEFAULT_BIN_RANGE_METHOD,
+        bin_width_rule: str = DEFAULT_BIN_WIDTH_RULE,
     ) -> BootstrapConfig:
         return self.registry.add_bootstrap_config(
-            method, npix, pct, n_iterations, base_seed, shuffle, bin_range_method
+            method, npix, pct, n_iterations, base_seed, shuffle, bin_range_method, bin_width_rule
         )
 
     def relocate_samples(self, old_prefix: Path, new_prefix: Path) -> list[SampleConfig]:

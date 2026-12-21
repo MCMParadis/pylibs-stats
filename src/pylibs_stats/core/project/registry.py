@@ -15,7 +15,7 @@ from pylibs_stats.core.config import (
     resolved_sample_path,
 )
 from pylibs_stats.core.exceptions import BootstrapError, ProjectError
-from pylibs_stats.core.pipeline.bin_range import DEFAULT_BIN_RANGE_METHOD
+from pylibs_stats.core.pipeline.bin_range import DEFAULT_BIN_RANGE_METHOD, DEFAULT_BIN_WIDTH_RULE
 from pylibs_stats.core.provenance import environment_hash, environment_record, file_sha256
 
 SCHEMA_VERSION = 2
@@ -374,9 +374,10 @@ class Registry:
         base_seed: int = 0,
         shuffle: bool = False,
         bin_range_method: str = DEFAULT_BIN_RANGE_METHOD,
+        bin_width_rule: str = DEFAULT_BIN_WIDTH_RULE,
     ) -> BootstrapConfig:
-        """Register (method, npix-or-pct, base_seed, shuffle, bin_range_method)
-        as a bootstrap
+        """Register (method, npix-or-pct, base_seed, shuffle, bin_range_method,
+        bin_width_rule) as a bootstrap
         config -- auto-assigning a sequential id like 'bootstrap001' -- or,
         if that exact identity is already registered, grow its
         `n_iterations` in place (a smaller/equal value is a no-op) rather
@@ -390,8 +391,16 @@ class Registry:
                 (
                     b
                     for b in fresh.bootstrap_configs.values()
-                    if (b.method, b.npix, b.pct, b.base_seed, b.shuffle, b.bin_range_method)
-                    == (method, npix, pct, base_seed, shuffle, bin_range_method)
+                    if (
+                        b.method,
+                        b.npix,
+                        b.pct,
+                        b.base_seed,
+                        b.shuffle,
+                        b.bin_range_method,
+                        b.bin_width_rule,
+                    )
+                    == (method, npix, pct, base_seed, shuffle, bin_range_method, bin_width_rule)
                 ),
                 None,
             )
@@ -411,6 +420,7 @@ class Registry:
                     base_seed=base_seed,
                     shuffle=shuffle,
                     bin_range_method=bin_range_method,
+                    bin_width_rule=bin_width_rule,
                 )
             fresh.bootstrap_configs[config.bootstrap_id] = config
         return config
